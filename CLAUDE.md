@@ -942,7 +942,7 @@ phone ─link─▶ printshare container (Unraid, port 8484) ─▶ Printables G
   control channel's TLS session is resumed**, no TLS close on the data channel; `BambuMqtt.java` = Eclipse Paho 1.2.5
   (gradle dep), subscribe/pushall on a separate thread - **a blocking subscribe inside Paho's connectComplete callback
   deadlocks (no message ever arrived)**). `BambuLanModule.kt` only passes calls through (events onMessage/onState); iOS/web
-  stubs reject. Java core tested with the JDK from `/mnt/user/AI/tools/jdk-17` against P1S .53 (probe found .20 + .53,
+  stubs reject. Java core tested with the JDK from `.tools/jdk-17` (was `/mnt/user/AI/tools/jdk-17`) against P1S .53 (probe found .20 + .53,
   MQTT report incl. AMS, upload 2 s, wrong code detected) - javac needs `-encoding UTF-8`.
 - JS: `lib/lan/bambuState.ts` (pure port of status_from/lanes/merge/ams_mapping, node-tested with the recorded P1S report),
   `lib/lan/bambu.ts` (`BambuPrinter`: one connection per host kept open - `close()` is a no-op; upload via `file.uri`, start
@@ -1118,7 +1118,9 @@ phone ─link─▶ printshare container (Unraid, port 8484) ─▶ Printables G
 ## Local Android builds on Tower (2026-10-01)
 - The EAS free queue can take hours → `bash scripts/android-build-local.sh releases/pocketprint3d-0.1.0-<n>.aab`
   (`eas build --local`, ~15 min first time). JDK 17 + Android SDK (platform 36, build-tools 36.0.0, NDK 27.1.12297006,
-  CMake 3.22.1) in `/mnt/user/AI/tools/` (persistent); Gradle cache + EAS work dir in /tmp (rebuilt if lost).
+  CMake 3.22.1) in `<project>/.tools/` (gitignored, 3.3 GB; the old `/mnt/user/AI/tools/` was gone by 2026-11-30 and was
+  reinstalled here: Adoptium JDK 17 tarball + Android cmdline-tools → `sdkmanager --licenses` + the packages above);
+  Gradle cache + EAS work dir in /tmp (rebuilt if lost). The JDK in `.tools/jdk-17` also serves the Bambu Java tests.
 - Same EAS upload key (SHA256 EF:EB:B4:82:…:07:37, checked against cloud build 14) and the remote versionCode
   counter (first local build = 17; queued cloud build 16 cancelled). Name the file after the versionCode in the log
   ("Incremented versionCode from … to …").
