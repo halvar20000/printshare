@@ -13,5 +13,10 @@ public class WebDataModule: Module {
         promise.resolve(true)
       }
     }.runOnQueue(.main)
+
+    // Website downloads are handled by the Android app only (iOS = Dominique's Swift app): the JS side falls back
+    AsyncFunction("downloadAsync") { (_: String, _: String?, _: String?, _: Double, promise: Promise) in
+      promise.reject("ERR_NOT_SUPPORTED", "website downloads are not supported on iOS")
+    }
   }
 }

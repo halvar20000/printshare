@@ -70,6 +70,7 @@ function Root() {
         <Stack.Screen name="timelapse/[id]" options={{ title: t("timelapseTitle") }} />
         <Stack.Screen name="spools" options={{ title: t("spools") }} />
         <Stack.Screen name="printables" options={{ title: "Printables" }} />
+        <Stack.Screen name="thingiverse" options={{ title: "Thingiverse" }} />
         <Stack.Screen name="manyfold" options={{ title: "Manyfold" }} />
         <Stack.Screen name="orca-account" options={{ title: "Orca Cloud" }} />
         <Stack.Screen name="failure-detection" options={{ title: t("failureTitle") }} />

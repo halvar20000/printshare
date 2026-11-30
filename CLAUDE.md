@@ -1104,6 +1104,17 @@ phone ─link─▶ printshare container (Unraid, port 8484) ─▶ Printables G
   after switching the mount to `files` the older cube was listed too (harmless). Live-checked with a local server +
   web build in Chromium (card, tap → prepare); not yet on Tower with the real SolidCraft export.
 
+## Thingiverse website in the Android app (2026-11-30, app only)
+- Since ~Nov 2026 `api.thingiverse.com` (and www) answer our servers with Cloudflare's bot check (403 "Just a moment…",
+  with or without token, also with our own UA); Thingiverse support didn't help. Don't work around the check server-side.
+- `app/thingiverse.tsx` + `components/ThingiverseWeb.tsx`: thingiverse.com in a WebView (real browser passes the check);
+  downloads caught in `onShouldStartLoadWithRequest`/`onOpenWindow` (`lib/webModel.isThingiverseDownload`: `download:<id>`,
+  `thing:<id>/zip`, cdn non-images, model extensions, blob:), loaded by `WebData.downloadAsync` (new native fn in
+  `modules/web-data`, Android: HttpURLConnection with the WebView's CookieManager cookies + UA, redirects by hand), fallback
+  the page's own `fetch` in base64 chunks. Zips unpacked on the phone with `fflate` (`modelsInZip`), several models → picker,
+  then `/prepare` with `fileUri`. "Mit PocketPrint3D drucken" = the thing's `/zip`. Discover tab card (Android only).
+  **Not yet tried on a phone** (needs a new native build); Thingiverse's real download URLs not verified from here.
+
 ## Local Android builds on Tower (2026-10-01)
 - The EAS free queue can take hours → `bash scripts/android-build-local.sh releases/pocketprint3d-0.1.0-<n>.aab`
   (`eas build --local`, ~15 min first time). JDK 17 + Android SDK (platform 36, build-tools 36.0.0, NDK 27.1.12297006,

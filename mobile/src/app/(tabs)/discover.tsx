@@ -4,7 +4,7 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { Image } from "expo-image";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, FlatList, Linking, Pressable, Text, TextInput, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, FlatList, Linking, Platform, Pressable, Text, TextInput, View, useWindowDimensions } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { Banner, Button, Card, Empty, Segmented, tap } from "@/components/ui";
@@ -126,6 +126,22 @@ export default function Discover() {
         </View>
         <Ionicons name="chevron-forward" size={18} color={c.sub} />
       </Pressable>
+      {Platform.OS === "android" ? (
+        <>
+          {/* Thingiverse's API blocks servers (Cloudflare, since November 2026): the website in the app instead (Android) */}
+          <Pressable onPress={() => { tap(); router.push("/thingiverse"); }} accessibilityRole="button"
+            accessibilityLabel={t("thingiverseWebOpen")}
+            style={{ flexDirection: "row", alignItems: "center", marginTop: 8, paddingVertical: 10, paddingHorizontal: 12,
+              borderRadius: 12, backgroundColor: c.card }}>
+            <Ionicons name="globe-outline" size={20} color={c.accent} style={{ marginRight: 10 }} />
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: c.text, fontSize: 15, fontWeight: "600" }}>{t("thingiverseWebOpen")}</Text>
+              <Text style={{ color: c.sub, fontSize: 13 }}>{t("thingiverseWebOpenSub")}</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={c.sub} />
+          </Pressable>
+        </>
+      ) : null}
       {available.length > 1 ? (
         <View style={{ marginTop: 12 }}>
           <Segmented values={available.map(s => s.id)} value={source} onChange={changeSource}
