@@ -211,6 +211,8 @@ const de = {
   actual: "Ist", target: "Soll", minutesAgo: "vor {m} min",
   cameraLive: "Live", cameraStill: "Standbild", cameraOffline: "Kamerabild nicht verfügbar",
   cameraDataHint: "Unterwegs werden Standbilder gezeigt, um Datenvolumen zu sparen (Live ≈ 1 GB pro Stunde).",
+  cameraFullscreen: "Vollbild", cameraExitFullscreen: "Vollbild beenden", cameraRotate: "Bild drehen (Hoch-/Querformat)",
+  cameraZoomHint: "Mit zwei Fingern zoomen, doppelt tippen für Nahansicht",
   // settings
   server: "Server", connected: "Verbunden", offline: "Offline", notConnected: "Nicht verbunden", changeServer: "Server ändern", changeAccount: "Konto wechseln",
   disconnect: "Trennen", disconnectQ: "Verbindung zum Server entfernen?",
@@ -710,6 +712,8 @@ const en: Strings = {
   actual: "Actual", target: "Target", minutesAgo: "{m} min ago",
   cameraLive: "Live", cameraStill: "Still", cameraOffline: "Camera image not available",
   cameraDataHint: "Away from home still images are shown to save mobile data (live ≈ 1 GB per hour).",
+  cameraFullscreen: "Full screen", cameraExitFullscreen: "Exit full screen", cameraRotate: "Rotate (portrait / landscape)",
+  cameraZoomHint: "Pinch to zoom, double-tap for a close-up",
   server: "Server", connected: "Connected", offline: "Offline", notConnected: "Not connected", changeServer: "Change server", changeAccount: "Switch account",
   disconnect: "Disconnect", disconnectQ: "Remove the connection to the server?",
   language: "Language", langAuto: "Automatic", about: "About PocketPrint3D",
