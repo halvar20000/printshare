@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.54.2
+- Camera in full screen (web app and Android app): tap the camera picture. Pinch or mouse wheel to zoom, double-tap
+  for a close-up at that spot (again = back), drag while zoomed; the rotate button turns the picture to landscape, a
+  single tap hides the buttons. Cameras mounted turned (`#rotate=90`) stay the right way round. Same as iOS 0.9.21.
+
 ## 0.54.1
 - Bambu Lab printers (P1S, P1P, X1, A1 …) print properly again. Since the switch to OrcaSlicer 2.5 (0.52.0) their own
   start code was missing: the server used a generic one that heated the nozzle to a fixed 205 °C, skipped Bambu's
