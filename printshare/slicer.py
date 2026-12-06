@@ -10,7 +10,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import klipper_time, model_info, thumbnails, transform
+from . import klipper_time, model_info, project_fix, thumbnails, transform
 from .config import PrinterConfig, Settings, SlicingConfig
 from .profiles import ProfileLibrary, load_user_preset, write_preset
 from .user_profiles import resolve_preset
@@ -178,6 +178,20 @@ class Slicer:
                                   timeout=self.settings.slice_timeout_s)
             log = (proc.stdout or "") + (proc.stderr or "")
             gcode_src = self._find_gcode(work / "out", slicing.plate)
+            warnings: list[str] = []
+            fixes = project_fix.out_of_range(log) if gcode_src is None and source.suffix.lower() == ".3mf" else {}
+            if fixes:
+                # project values outside this OrcaSlicer's ranges (e.g. from Bambu Studio): clamp them, slice again
+                fixed = work / "fixed" / source.name
+                changed = project_fix.clamp_project(source, fixed, fixes)
+                if changed:
+                    cmd = [str(fixed) if c == str(source) else c for c in cmd]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=work,
+                                          timeout=self.settings.slice_timeout_s)
+                    log += "\n--- retry with corrected project settings: " + ", ".join(changed) + "\n"
+                    log += (proc.stdout or "") + (proc.stderr or "")
+                    gcode_src = self._find_gcode(work / "out", slicing.plate)
+                    warnings.append("project settings corrected: " + ", ".join(changed))
             if gcode_src is None:
                 tail = "\n".join(log.strip().splitlines()[-25:])
                 if proc.returncode < 0:   # killed by a signal, e.g. -11 = segmentation fault
@@ -207,7 +221,7 @@ class Slicer:
                          for i in range(len(fs))]
                 per = [{"index": i + 1, "color": colors[i] if i < len(colors) else None, "preset": names[i],
                         "grams": grams[i] if i < len(grams) else None} for i in range(len(fs))]
-            return SliceResult(target, t, g, mtr, layers, log, filaments=per, copies=placed)
+            return SliceResult(target, t, g, mtr, layers, log, warnings=warnings, filaments=per, copies=placed)
         finally:
             if not self.settings.keep_work_files:
                 shutil.rmtree(work, ignore_errors=True)
