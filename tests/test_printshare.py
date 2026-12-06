@@ -518,3 +518,59 @@ def test_bambu_p1s_slices_with_its_own_start_gcode(tmp_path):
     assert "M109 S205" not in body
     temps = {int(t) for t in re.findall(r"^M10[49] S(\d+)", body, re.M)}
     assert max(temps) >= 230, temps                                  # PETG temperature reaches the nozzle
+
+
+def test_project_fix_reads_orca_range_errors_and_clamps(tmp_path):
+    """Bambu Studio projects can carry values OrcaSlicer 2.4.2's CLI refuses (seen live: raft_first_layer_expansion -1)."""
+    import json
+    import zipfile
+
+    from printshare import project_fix
+    log = ('warning: x.3mf: value "enabled" for ensure_vertical_shell_thickness is not valid, using "ensure_all"\n'
+           "Param values in 3mf/config error: \n"
+           "raft_first_layer_expansion: -1 not in range [0, 3.40282e+38]\n"
+           "top_shell_layers: 2000 not in range [0, 1000]\n")
+    fixes = project_fix.out_of_range(log)
+    assert fixes == {"raft_first_layer_expansion": (0.0, 3.40282e38), "top_shell_layers": (0.0, 1000.0)}
+    assert project_fix.out_of_range("something else: -1 not in range [0, 1]") == {}
+
+    src, dst = tmp_path / "p.3mf", tmp_path / "fixed" / "p.3mf"
+    with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("3D/3dmodel.model", "<model/>")
+        z.writestr("Metadata/project_settings.config", json.dumps(
+            {"raft_first_layer_expansion": "-1", "top_shell_layers": ["2000"], "wall_loops": "3"}))
+        z.writestr("Metadata/model_settings.config",
+                   '<config><object id="1"><metadata key="raft_first_layer_expansion" value="-1"/></object></config>')
+    assert project_fix.clamp_project(src, dst, fixes) == ["raft_first_layer_expansion", "top_shell_layers"]
+    with zipfile.ZipFile(dst) as z:
+        cfg = json.loads(z.read("Metadata/project_settings.config"))
+        assert (cfg["raft_first_layer_expansion"], cfg["top_shell_layers"], cfg["wall_loops"]) == ("0", ["1000"], "3")
+        assert 'value="0"' in z.read("Metadata/model_settings.config").decode()
+        assert z.read("3D/3dmodel.model") == b"<model/>"
+    assert project_fix.clamp_project(dst, tmp_path / "again.3mf", fixes) == []   # nothing left to fix
+    assert not (tmp_path / "again.3mf").exists()
+
+
+@needs_orca
+def test_slice_project_with_out_of_range_value(tmp_path):
+    """Real OrcaSlicer: a project with raft_first_layer_expansion -1 (as from Bambu Studio) fails with
+    'Param values in 3mf/config error'; the slicer clamps the value and slices again."""
+    import json
+    import zipfile
+
+    from printshare.slicer import Slicer
+    good = _two_colour_3mf(tmp_path)
+    bad = tmp_path / "bambu_project.3mf"
+    with zipfile.ZipFile(good) as zin, zipfile.ZipFile(bad, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.lstrip("/") == "Metadata/project_settings.config":
+                cfg = json.loads(data)
+                cfg["raft_first_layer_expansion"] = "-1"
+                data = json.dumps(cfg).encode()
+            zout.writestr(info, data)
+    s = _settings(tmp_path / "s")
+    printer = PrinterConfig(id="cc", type="elegoo_sdcp", host="127.0.0.1")
+    res = Slicer(s).slice(bad, printer, tmp_path / "out")
+    assert res.gcode_path.is_file(), res.log[-3000:]
+    assert "raft_first_layer_expansion" in " ".join(res.warnings), res.log[-3000:]

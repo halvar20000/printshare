@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.54.3
+- 3MF projects from Bambu Studio / MakerWorld slice again when they carry a setting outside OrcaSlicer's allowed
+  range (seen: `raft_first_layer_expansion = -1`, error "Param values in 3mf/config error", exit 238). The value is
+  set to the nearest allowed one in a copy of the project and the slice is repeated.
+
 ## 0.54.2
 - Camera in full screen (web app and Android app): tap the camera picture. Pinch or mouse wheel to zoom, double-tap
   for a close-up at that spot (again = back), drag while zoomed; the rotate button turns the picture to landscape, a
