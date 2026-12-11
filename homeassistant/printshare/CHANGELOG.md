@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.54.3
+- 3MF projects from Bambu Studio / MakerWorld slice again when they carry a setting outside OrcaSlicer's allowed
+  range (seen: `raft_first_layer_expansion = -1`, error "Param values in 3mf/config error", exit 238). The value is
+  set to the nearest allowed one in a copy of the project and the slice is repeated.
+
+## 0.54.2
+- Camera in full screen (web app and Android app): tap the camera picture. Pinch or mouse wheel to zoom, double-tap
+  for a close-up at that spot (again = back), drag while zoomed; the rotate button turns the picture to landscape, a
+  single tap hides the buttons. Cameras mounted turned (`#rotate=90`) stay the right way round. Same as iOS 0.9.21.
+
+## 0.54.1
+- Bambu Lab printers (P1S, P1P, X1, A1 …) print properly again. Since the switch to OrcaSlicer 2.5 (0.52.0) their own
+  start code was missing: the server used a generic one that heated the nozzle to a fixed 205 °C, skipped Bambu's
+  levelling/purge sequence and printed PETG and other hot materials as spaghetti. Orca 2.5 keeps that code in
+  separate template presets (`include`), which are now merged like Orca does. Other printers were not affected.
+
+## 0.54.0
+- Live Activity on the iPhone with more information: nozzle, bed and chamber temperature, a "heating up" phase before
+  the first layer, and updates whenever something visible changes (at most once a minute) instead of every 5 %. The
+  app shows the print up to the current layer as a picture.
+- New, off by default: a camera picture as a check when the first layer is done, at half time and when the print is
+  finished (Settings → Notifications → "Camera pictures").
+
+## 0.53.4
+- "Upload and Print" from OrcaSlicer 2.5 (Moonraker host) no longer reports an error although the print started. The
+  answer to the upload now has Moonraker's own shape, so Orca sees the stored file name (special characters like `°`
+  or `+` become `_`) and that the print already runs, and doesn't try to start it a second time.
+- Orca's list of storage folders (`/server/files/roots`) gets a proper answer instead of the web page.
+- A second start request for a file whose print is already starting answers "ok" and never starts it twice.
+
+## 0.53.3
+- OrcaSlicer's filament sync through PocketPrint3D works now. Orca's Klipper/Moonraker connection drops the path of the
+  host address, so `http://<server>:8484/orca/<printer>` never reached PocketPrint3D (Orca showed "Invalid JSON
+  response"). Enter just `http://<server>:8484` as the host in OrcaSlicer; the API key names the printer: the server's
+  token alone when the server has one printer, otherwise `<token>:<printer id>` (cloud: the printer's own key as before).
+- The slots Orca syncs come from AFC's lane objects, as in the apps. AFC's own list for Orca can be out of date (a loaded
+  slot showed as empty).
+- A print that ends in a printer error now shows the printer's reason on the job (Klipper/COSMOS, e.g. "Error during
+  homing probe: Communication timeout during homing") instead of only "cancelled".
+
+## 0.53.2
+- Web app and Android app: the printers page shows every printer at once with "Checking the status …" and fills in each
+  status as it arrives. Before, a switched-off printer kept the whole page empty until its status request timed out
+  (same as the iPhone app since 0.9.6).
+
+## 0.53.1
+- iPhone: a print OrcaSlicer starts through PocketPrint3D ("Upload and Print") now shows its Live Activity on the lock
+  screen, like prints started from the app. Before, it only got the notification at the end.
+
+## 0.53.0
+- One web page instead of two: the last settings of the classic page are in the web app (and the Android app) now -
+  smart plug through Home Assistant incl. "switch on when needed" (printer settings → Smart plug), the QR code to
+  connect another phone and "Print from anywhere" (this server as a bridge to PocketPrint3D Cloud), both under
+  Settings → Advanced. The classic page is gone: `/classic` opens the web app, `PRINTSHARE_CLASSIC_WEB` has no effect
+  any more.
+
+## 0.52.1
+- The web app (and the Android app) can do what 0.50.0 brought: choose slots while the printer is off (last seen
+  slots), "Switch on and print" for printers whose smart plug may switch them on, and a clear message when a slot holds
+  another material than chosen. When the printer waits for an answer (0.51.0), the job screen asks "Print anyway" /
+  "Don't print".
+
+## 0.52.0
+- Slicing with **OrcaSlicer 2.5.0** (was 2.4.2): about 1200 printer models (about 190 new, e.g. Bambu Lab H2C and
+  A2L), new filament profiles, faster slicing.
+- Presets OrcaSlicer 2.5 renamed (about 750 filament presets, e.g. "Prusa Generic PLA @MK4S" → "Generic PLA @Prusa MK4S")
+  keep working under their old names: saved choices, config.yaml and uploaded presets based on them are mapped to the
+  new name.
+- Multicolour prints: the grams now include the filament purged at every colour change (CANVAS/AFC purge too; 2.4.2
+  counted nothing for it without a prime tower), so spool bookings come closer to what the printer really uses.
+- Fixed: the total filament of a multicolour print showed the first colour only.
+- Print times and filament can differ a little from 2.4.2 (newer profiles). Benchy with the standard profiles:
+  Centauri 35m32s → 35m10s, COSMOS 34m52s → 33m49s, P1S 31m15s → 32m03s, Prusa MK4S 1h04m → 40m16s.
+
+## 0.51.0
+- Push notifications for the apps: print finished or cancelled, paused, printer error, AI failure alert, print not
+  started. They go through the push relay of PocketPrint3D Cloud (also for your own server); the texts are encrypted
+  on your server and only your phone can read them. Live Activity updates (lock screen, Dynamic Island) for prints.
+- "Switch on and print": when a slot holds another material after switching on, the print waits 10 minutes and the app
+  asks "check or cancel" instead of giving up right away. Nobody answers → not started, the printer is switched off again.
+
+## 0.50.0
+- Print on a switched-off printer from the app: with a smart plug set to "switch on when needed", "switch on and print"
+  switches the printer on, waits until it is ready (also its filament system) and then starts - like OrcaSlicer's
+  "Upload and Print".
+- Slots can be chosen while the printer is off: the server remembers the last slots (AFC/AMS lanes) it saw
+  (`GET /api/printers/{id}/lanes`).
+- Before the start the chosen slots are checked again: is a slot empty now, or holds another material than when you
+  chose it, the print is not started and the app says which slot doesn't fit. Another colour is fine.
+
+## 0.49.1
+- Slots (AFC lanes) show up again on COSMOS 26.10.0: its newer AFC reports a lane's tool as a list (`map: ["T3"]`)
+  instead of `"T3"`, so every lane had no tool and the apps offered no slot to print with. Both forms are read now; a
+  lane mapped to several tools uses the one in use (`current_map`), else the lowest. Same fix in the Android app's
+  direct Wi-Fi connection.
+
 ## 0.49.0
 - Inbox folder: new model files (STL/3MF/OBJ/STEP) in a folder you mount as `/inbox` show up on the home screen of the
   app and the web app under "New in the inbox folder" - e.g. the export folder of SolidCraft or another CAD program,

@@ -36,6 +36,7 @@ Cloud mode only (settings.cloud, docs/CLOUD.md) - accounts instead of one token:
   POST /api/jobs/{id}/send  {"start": true, "confirm": true}  -> upload (and start) after review
   DELETE /api/jobs/{id}
   GET  /api/printers/{id}/status   (+ "kind": idle|active|paused|done|stopped|error|unknown)
+  GET  /api/printers/{id}/lanes    slots live, or the last ones seen while the printer is off (0.50.0)
   GET  /api/printers/{id}/power     smart plug state {available, state}; POST {"on": bool} (issue #9)
   GET/PUT/DELETE /api/printers/{id}/power/config   Home Assistant URL / token (never returned) / entity
   POST /api/printers/{id}/power/test | /power/entities   check the settings, list switchable entities
@@ -44,6 +45,9 @@ Cloud mode only (settings.cloud, docs/CLOUD.md) - accounts instead of one token:
   GET  /api/printers/{id}/temperatures   history {heater: [[seconds before now, actual, target], …]}
   GET  /api/printers/{id}/camera   {"available", "stream", …};  …/camera/snapshot?w=640 (JPEG);  …/camera/stream (MJPEG)
   POST /api/printers/{id}/control  {"action": "pause"|"resume"|"cancel", "confirm": true}
+  GET  /api/push, POST/PUT/DELETE /api/push/devices[/{id}], POST /api/jobs/{id}/live-activity   push (0.51.0, docs/PUSH.md)
+  POST /api/jobs/{id}/decision     {"action": "start"|"abort", "confirm"} for a job waiting in needs_decision (0.51.0)
+  POST /push/register | /push/send | /push/unregister    the push relay (cloud only)
 One-shot (CLI / iOS Shortcut):
   POST /api/print   {"link": "...", "printer": "cc-thomas", "file": 1, "start": true}
 """
@@ -73,9 +77,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.exception_handlers import http_exception_handler
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.staticfiles import StaticFiles
@@ -103,6 +108,7 @@ from . import filament_db
 from . import manyfold as mf
 from . import failure_watch as fw
 from . import inbox as inbox_mod
+from .push import apns as push_apns, notify as push_notify, relay as push_relay
 from .cloud.mail import BrevoMailer, LogMailer, Mailer, MailError
 from .config import BRIM_TYPES, INFILL_PATTERNS, SUPPORT_TYPES, JobOptions, PrinterConfig, Settings, load_settings, printer_from_config
 from . import camera as cam
@@ -128,6 +134,8 @@ UPLOAD_PREFIX = "upload:"
 settings = load_settings()
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
+    global _MAIN_LOOP
+    _MAIN_LOOP = asyncio.get_running_loop()      # push notifications from endpoints in the thread pool
     if not settings.cloud:
         WATCHER.start()            # AI failure detection (0.23.0); idles until it is set up
         BRIDGE_CLIENT.start()      # bridge mode (0.25.0); idles until it is switched on
@@ -143,7 +151,7 @@ async def _lifespan(_app):
     await asyncio.to_thread(JOB_STORE.sync, JOBS)
 
 
-app = FastAPI(title="PocketPrint3D", version="0.49.0", lifespan=_lifespan)
+app = FastAPI(title="PocketPrint3D", version="0.53.0", lifespan=_lifespan)
 BRIDGE_CLIENT = BridgeClient(lambda: settings, bridge_dispatch, app.version)
 app.add_middleware(GZipMiddleware, minimum_size=2000)  # layer previews are large but compress well
 app.mount("/static", StaticFiles(directory=WEB), name="static")
@@ -448,6 +456,7 @@ async def auth_delete_account(response: Response, confirm: bool = False, acct: A
     bridge_ids = [b["id"] for b in BRIDGES.list(acct.id)]
     ACCOUNTS.delete_user(acct.id)
     _tags().forget_owner(acct.id)
+    _notifier().remove_owner(acct.id)
     for bid in bridge_ids:
         await HUB.disconnect(bid, "the account was deleted")
     response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="strict")
@@ -722,12 +731,17 @@ def _track_jobs(owner: str, printer_id: str, status: dict[str, Any] | None) -> N
             and (j.get("printer") or (j.get("result") or {}).get("printer")) == printer_id]
     for job in mine:
         if job.get("state") in jobtrack.TRACKED:
+            before = job.get("state")
             jobtrack.track(job, status, kind)
+            _push_job_changed(job, before, status, kind)      # notifications + Live Activity (0.51.0)
     ext = jobtrack.external(mine, printer_id, status, kind)
     if ext is not None:
         job = _new_job(jobtrack.EXTERNAL, "started", ext.pop("request"), owner=owner)
         job.update(ext)
         job["log"].append("Started on the printer, not through PocketPrint3D")
+        _push_event(job, "external")
+        if _push_enabled():
+            _push_run(_safe(_notifier().start_activity(owner, job, printer_id)))
         if not settings.cloud and owner == "local" and _timelapse_wanted(None):
             _spawn(_external_timelapse(job))
 
@@ -895,6 +909,9 @@ async def _orca_print(acct: Account, job: dict[str, Any]) -> None:
     except HTTPException as e:
         job["log"].append(f"Not started: {e.detail}")
         return
+    if _push_enabled():
+        # nobody's phone started this print: the Live Activity comes by push-to-start (0.53.1)
+        _push_run(_safe(_notifier().start_activity(job.get("owner", "local"), job, job["printer"])))
     for _ in range(30 * 60):             # switching on and booting the printer included (wake.WAKE_TIMEOUT_S)
         if job["state"] != "sending":
             break
@@ -977,6 +994,7 @@ def _orca_start(acct: Account, printer: PrinterConfig, job: dict[str, Any]) -> b
     if acct.cloud and not printer.bridge:
         job["log"].append("Start it in the app (this printer is reached by your phone on the Wi-Fi)")
         return False
+    job["orca_start"] = time.time()     # before the job leaves "sliced": a quick second start must not start it again
     _spawn(_orca_print(acct, job))
     return True
 
@@ -999,11 +1017,34 @@ def _orca_host(request: Request, printer_id: str) -> tuple[Account, PrinterConfi
         if printer.id != printer_id:
             raise HTTPException(403, "this key belongs to another printer")
         return acct, printer
-    key = request.headers.get("x-api-key") or request.query_params.get("apikey") or _token(request)
+    key = request.headers.get("x-api-key") or request.query_params.get("apikey") or _token(request) or ""
+    if ":" in key:                       # the key for path-less addresses (0.53.3) works here too
+        key = key.rpartition(":")[0]
     if settings.api_token and not (key and secrets.compare_digest(key, settings.api_token)):
         raise HTTPException(401, "invalid API key - use the server's token (Settings → Connect app)")
     acct = Account("local", settings)
     return acct, _printer(acct, printer_id)
+
+
+def _orca_root(request: Request) -> tuple[Account, PrinterConfig]:
+    """OrcaSlicer's Moonraker printer agent drops the path of the host address (2.4.2 `dev_id_from_address`), so it
+    reaches `<server>/server/info` instead of `<server>/orca/<id>/server/info` (0.53.3). The printer comes from the
+    API key: the printer's upload key in the cloud; on an own server the token alone (one printer) or
+    `<token>:<printer id>`."""
+    if settings.cloud:
+        return _octo_auth(request)
+    key = request.headers.get("x-api-key") or request.query_params.get("apikey") or _token(request) or ""
+    token, _, printer_id = key.rpartition(":") if ":" in key else (key, "", "")
+    if settings.api_token and not (token and secrets.compare_digest(token, settings.api_token)):
+        raise HTTPException(401, "invalid API key - use the server's token (Settings → Connect app)")
+    acct = Account("local", settings)
+    if printer_id:
+        return acct, _printer(acct, printer_id)
+    printers = acct.settings.printers
+    if len(printers) != 1:
+        raise HTTPException(409, "several printers on this server - use the API key <token>:<printer id> in OrcaSlicer"
+                            if printers else "no printer on this server")
+    return acct, printers[0]
 
 
 def _moonraker_ok(result: Any) -> dict[str, Any]:
@@ -1024,8 +1065,16 @@ async def orca_host_files_local(printer_id: str, request: Request) -> dict[str, 
 
 @app.get("/orca/{printer_id}/server/info")
 def orca_host_server_info(printer_id: str, request: Request) -> dict[str, Any]:
+    return _orca_server_info(_orca_host(request, printer_id)[1])
+
+
+@app.get("/server/info")
+def orca_root_server_info(request: Request) -> dict[str, Any]:
+    return _orca_server_info(_orca_root(request)[1])
+
+
+def _orca_server_info(printer: PrinterConfig) -> dict[str, Any]:
     """Always "ready": OrcaSlicer may send while the printer itself is off."""
-    _, printer = _orca_host(request, printer_id)
     return _moonraker_ok({"klippy_connected": True, "klippy_state": "ready", "hostname": printer.name,
                           "machine_name": printer.name, "moonraker_version": MOONRAKER_INFO_VERSION,
                           "api_version": [1, 5, 0], "api_version_string": "1.5.0", "components": ["database"],
@@ -1035,6 +1084,16 @@ def orca_host_server_info(printer_id: str, request: Request) -> dict[str, Any]:
 @app.get("/orca/{printer_id}/printer/objects/list")
 def orca_host_objects_list(printer_id: str, request: Request) -> dict[str, Any]:
     _orca_host(request, printer_id)
+    return _orca_objects_list()
+
+
+@app.get("/printer/objects/list")
+def orca_root_objects_list(request: Request) -> dict[str, Any]:
+    _orca_root(request)
+    return _orca_objects_list()
+
+
+def _orca_objects_list() -> dict[str, Any]:
     return _moonraker_ok({"objects": ["print_stats", "virtual_sdcard", "extruder", "heater_bed", "fan"]})
 
 
@@ -1047,9 +1106,18 @@ async def _orca_status(acct: Account, printer_id: str) -> dict[str, Any] | None:
 
 @app.get("/orca/{printer_id}/printer/objects/query")
 async def orca_host_objects_query(printer_id: str, request: Request) -> dict[str, Any]:
+    return await _orca_objects_query(*_orca_host(request, printer_id), request)
+
+
+@app.get("/printer/objects/query")
+async def orca_root_objects_query(request: Request) -> dict[str, Any]:
+    return await _orca_objects_query(*_orca_root(request), request)
+
+
+async def _orca_objects_query(acct: Account, printer: PrinterConfig, request: Request) -> dict[str, Any]:
     """Klipper printers that are on: the real answer (e.g. Happy Hare's `mmu` for Orca's filament sync); otherwise
     a small status built from the adapter's (standby while the printer is off)."""
-    acct, printer = _orca_host(request, printer_id)
+    printer_id = printer.id
     if printer.type == "moonraker" and not acct.cloud:
         real = await _moonraker_get(printer, "/printer/objects/query", dict(request.query_params))
         if real is not None:
@@ -1080,17 +1148,23 @@ async def _moonraker_get(printer: PrinterConfig, path: str, params: dict[str, An
         return None
 
 
-def lane_data(lanes: list[dict[str, Any]]) -> dict[str, Any]:
+def lane_data(lanes: list[dict[str, Any]], printer_data: dict[str, Any] | None = None) -> dict[str, Any]:
     """Our lanes in the layout AFC writes to Moonraker's `lane_data` namespace for OrcaSlicer (key laneN, "lane" =
-    tool number). An empty lane has no material, so Orca shows it as empty."""
+    tool number). An empty lane has no material, so Orca shows it as empty. Temperatures, TD and scan time come from
+    the printer's own `lane_data` entry of the same tool when there is one."""
+    own = {str(v.get("lane")): v for v in (printer_data or {}).values() if isinstance(v, dict)}
     out: dict[str, Any] = {}
     for ln in lanes:
         if not isinstance(ln.get("tool"), int):
             continue
         loaded = ln.get("loaded") is not False
+        extra = own.get(str(ln["tool"])) or {}
         out[f"lane{len(out) + 1}"] = {
             "color": (ln.get("color") or "") if loaded else "", "material": (ln.get("material") or "") if loaded else "",
-            "bed_temp": None, "nozzle_temp": None, "scan_time": "", "td": "", "lane": str(ln["tool"]),
+            "bed_temp": extra.get("bed_temp") if loaded else None,
+            "nozzle_temp": extra.get("nozzle_temp") if loaded else None,
+            "scan_time": (extra.get("scan_time") or "") if loaded else "", "td": (extra.get("td") or "") if loaded else "",
+            "lane": str(ln["tool"]),
             "spool_id": ln.get("spool_id") if isinstance(ln.get("spool_id"), int) else None}
     return out
 
@@ -1102,21 +1176,35 @@ def _lane_cache(acct: Account, printer_id: str) -> Path:
 @app.get("/orca/{printer_id}/server/database/item")
 async def orca_host_database(printer_id: str, request: Request, namespace: str = "", key: str | None = None
                              ) -> dict[str, Any]:
-    """OrcaSlicer's filament sync. The printer's own `lane_data` if it has one, else its lanes as PocketPrint3D sees
-    them; the last answer is kept, so Orca can sync while the printer is off."""
     acct, printer = _orca_host(request, printer_id)
+    return await _orca_database(acct, printer, namespace, key)
+
+
+@app.get("/server/database/item")
+async def orca_root_database(request: Request, namespace: str = "", key: str | None = None) -> dict[str, Any]:
+    acct, printer = _orca_root(request)
+    return await _orca_database(acct, printer, namespace, key)
+
+
+async def _orca_database(acct: Account, printer: PrinterConfig, namespace: str, key: str | None) -> dict[str, Any]:
+    """OrcaSlicer's filament sync. The lanes as PocketPrint3D reads them from the printer (AFC's lane objects); the
+    printer's own `lane_data` only when PocketPrint3D sees no lanes - AFC doesn't always keep it up to date (seen
+    2026-11-22: a loaded lane listed as empty there). The last answer is kept, so Orca can sync while the printer is off."""
+    printer_id = printer.id
     if namespace != "lane_data":
         raise HTTPException(404, f"Namespace '{namespace}' not found")
     value: dict[str, Any] | None = None
+    real: dict[str, Any] | None = None
     if printer.type == "moonraker" and not acct.cloud:
-        real = await _moonraker_get(printer, "/server/database/item", {"namespace": "lane_data"})
-        got = ((real or {}).get("result") or {}).get("value")
+        got = ((await _moonraker_get(printer, "/server/database/item", {"namespace": "lane_data"}) or {})
+               .get("result") or {}).get("value")
         if isinstance(got, dict) and got:
-            value = got
-    if value is None:
-        st = await _orca_status(acct, printer_id)
-        if st is not None and st.get("lanes"):
-            value = lane_data(st["lanes"])
+            real = got
+    st = await _orca_status(acct, printer_id)
+    if st is not None and st.get("lanes"):
+        value = lane_data(st["lanes"], real)
+    elif real is not None:
+        value = real
     cache = _lane_cache(acct, printer_id)
     if value:
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -1135,10 +1223,38 @@ async def orca_host_database(printer_id: str, request: Request, namespace: str =
 
 @app.post("/orca/{printer_id}/server/files/upload", status_code=201)
 async def orca_host_upload(printer_id: str, request: Request) -> dict[str, Any]:
-    acct, printer = _orca_host(request, printer_id)
+    return await _orca_upload(*_orca_host(request, printer_id), request)
+
+
+@app.post("/server/files/upload", status_code=201)
+async def orca_root_upload(request: Request) -> dict[str, Any]:
+    return await _orca_upload(*_orca_root(request), request)
+
+
+async def _orca_upload(acct: Account, printer: PrinterConfig, request: Request) -> dict[str, Any]:
+    """Moonraker answers an upload with a bare object, not the {"result": ...} envelope of its other endpoints.
+    OrcaSlicer 2.5 reads `item.path` (the stored, cleaned-up name) and `print_started` from the top level: with the
+    envelope (0.46.0-0.53.3) it took the original name and called /printer/print/start itself after a print we had
+    already started - "not found" although the print ran (0.53.4)."""
     job, name, started = await _orca_receive(acct, printer, request)
-    return _moonraker_ok({"item": {"path": name, "root": "gcodes"}, "print_started": started,
-                          "print_queued": False, "action": "create_file"})
+    return {"item": {"path": name, "root": "gcodes"}, "print_started": started, "print_queued": False,
+            "action": "create_file"}
+
+
+ORCA_ROOTS = [{"name": "gcodes", "path": "/gcodes", "permissions": "rw"}]
+
+
+@app.get("/orca/{printer_id}/server/files/roots")
+def orca_host_roots(printer_id: str, request: Request) -> dict[str, Any]:
+    _orca_host(request, printer_id)
+    return _moonraker_ok(ORCA_ROOTS)
+
+
+@app.get("/server/files/roots")
+def orca_root_roots(request: Request) -> dict[str, Any]:
+    """OrcaSlicer 2.5 lists the storage roots before an upload (before 0.53.4 it got the web app's page here)."""
+    _orca_root(request)
+    return _moonraker_ok(ORCA_ROOTS)
 
 
 def _orca_job_for(acct: Account, printer_id: str, filename: str) -> dict[str, Any]:
@@ -1147,9 +1263,25 @@ def _orca_job_for(acct: Account, printer_id: str, filename: str) -> dict[str, An
     for job in sorted(JOBS.values(), key=lambda j: j.get("created") or 0, reverse=True):
         if (job.get("owner", "local") == acct.id and job.get("printer") == printer_id
                 and (job.get("request") or {}).get("source") == "orcaslicer" and job["state"] in ("sliced", "uploaded")
+                and not job.get("orca_start")
                 and Path((job.get("result") or {}).get("gcode") or "").name == name):
             return job
     raise HTTPException(400, f"File '{filename}' not found - send it from OrcaSlicer again")
+
+
+def _orca_started_already(acct: Account, printer_id: str, filename: str) -> bool:
+    """A start for a file whose upload started the print already (`print=true`) within the last 10 minutes: nothing
+    to do. Orca falls back to its own start when it misreads the upload answer - that must not fail."""
+    name = _orca_file_name(filename.strip().strip('"\''))
+    for job in JOBS.values():
+        if (job.get("owner", "local") == acct.id and job.get("printer") == printer_id
+                and (job.get("request") or {}).get("source") == "orcaslicer"
+                and job["state"] in ("sliced", "sending", "needs_decision", "started")
+                and time.time() - (job.get("orca_start") or 0) < 600
+                and not (job["state"] == "sliced" and job.get("error"))      # that start failed: say so
+                and Path((job.get("result") or {}).get("gcode") or "").name == name):
+            return True
+    return False
 
 
 class OrcaScript(BaseModel):
@@ -1158,12 +1290,23 @@ class OrcaScript(BaseModel):
 
 @app.post("/orca/{printer_id}/printer/gcode/script")
 async def orca_host_script(printer_id: str, req: OrcaScript, request: Request) -> dict[str, Any]:
+    return _orca_script(*_orca_host(request, printer_id), req)
+
+
+@app.post("/printer/gcode/script")
+async def orca_root_script(req: OrcaScript, request: Request) -> dict[str, Any]:
+    return _orca_script(*_orca_root(request), req)
+
+
+def _orca_script(acct: Account, printer: PrinterConfig, req: OrcaScript) -> dict[str, Any]:
     """Only the start of a file sent before (Orca's "Print": upload, then SDCARD_PRINT_FILE). Anything else - pause,
     cancel, own G-code - belongs in the app, where it is confirmed."""
-    acct, printer = _orca_host(request, printer_id)
+    printer_id = printer.id
     m = re.fullmatch(r"\s*SDCARD_PRINT_FILE\s+FILENAME=(.+?)\s*", req.script, re.I)
     if not m:
         raise HTTPException(400, "only SDCARD_PRINT_FILE is supported here - control the printer in the PocketPrint3D app")
+    if _orca_started_already(acct, printer_id, m.group(1)):
+        return _moonraker_ok("ok")
     job = _orca_job_for(acct, printer_id, m.group(1))
     if not _orca_start(acct, printer, job):
         raise HTTPException(400, "this printer is started from the PocketPrint3D app on your phone")
@@ -1176,8 +1319,18 @@ class OrcaPrintStart(BaseModel):
 
 @app.post("/orca/{printer_id}/printer/print/start")
 async def orca_host_print_start(printer_id: str, req: OrcaPrintStart, request: Request) -> dict[str, Any]:
-    acct, printer = _orca_host(request, printer_id)
-    job = _orca_job_for(acct, printer_id, req.filename)
+    return _orca_print_start(*_orca_host(request, printer_id), req)
+
+
+@app.post("/printer/print/start")
+async def orca_root_print_start(req: OrcaPrintStart, request: Request) -> dict[str, Any]:
+    return _orca_print_start(*_orca_root(request), req)
+
+
+def _orca_print_start(acct: Account, printer: PrinterConfig, req: OrcaPrintStart) -> dict[str, Any]:
+    if _orca_started_already(acct, printer.id, req.filename):
+        return _moonraker_ok("ok")
+    job = _orca_job_for(acct, printer.id, req.filename)
     if not _orca_start(acct, printer, job):
         raise HTTPException(400, "this printer is started from the PocketPrint3D app on your phone")
     return _moonraker_ok("ok")
@@ -1348,6 +1501,26 @@ def _bridge_event(bridge_id: str, user_id: str, event: str, data: dict[str, Any]
         job = JOBS.get(str(data.get("job") or ""))
         if job is not None and job.get("owner") == user_id and isinstance(data.get("message"), str):
             job.setdefault("log", []).append(data["message"][:200])
+        return
+    if event == "job.decision":
+        # 0.51.0: the bridge switched the printer on and a slot holds another material - it waits for the user
+        job = JOBS.get(str(data.get("job") or ""))
+        problems = data.get("problems") if isinstance(data.get("problems"), list) else []
+        if job is not None and job.get("owner") == user_id and job.get("state") == "sending" and problems:
+            until = data.get("until") if isinstance(data.get("until"), (int, float)) else time.time() + DECISION_S
+            job.update(state="needs_decision", slot_problems=problems[:16],
+                       decision={"until": until, "problems": problems[:16]})
+            _push_event(job, "decision", once=False, problem_data=problems[0])
+            _push_activity(job)
+        return
+    if event == "watch.alert" and ACCOUNTS is not None:
+        remote = str(data.get("printer") or "")
+        row = next((p for p in ACCOUNTS.printers(user_id) if p.get("bridge") == bridge_id
+                    and (p.get("remote") or p.get("id")) == remote), None)
+        if row is not None:
+            job = next((j for j in JOBS.values() if j.get("owner") == user_id and j.get("state") == "started"
+                        and _job_printer(j) == row["id"]), None)
+            _push_event(job, "ai_alert", printer=row["id"], owner=user_id, once=False)
 
 
 class BridgePrinterAdd(BaseModel):
@@ -1685,7 +1858,9 @@ def _printer_json(acct: Account, printer_id: str) -> dict[str, Any]:
             # DO-01: the app shows the leveling switch only where it works per print
             "leveling": p.auto_leveling if p.type in LEVELING_TYPES else None,
             # issue #9: a smart plug is set up -> the app offers "switch on" while the printer is off
-            "power": plug.load(acct.settings.config_dir, p.id) is not None,
+            "power": (pw := plug.load(acct.settings.config_dir, p.id)) is not None,
+            # 0.46.0: the plug switches the printer on for a start with wake=true (OrcaSlicer, and the apps since 0.50.0)
+            "auto_on": bool(pw and pw.auto_on),
             "cosmos": p.slicing.machine_preset == "cosmos",
             # docs/BRIDGE.md: reached through a bridge at home (the app uses these endpoints instead of the Wi-Fi)
             "bridge": p.bridge}
@@ -1763,7 +1938,9 @@ async def options(printer_id: str, process: str | None = None, acct: Account = D
 @app.get("/api/printers/{printer_id}/status")
 async def status(printer_id: str, acct: Account = Depends(auth)) -> dict[str, Any]:
     if _via_bridge(acct, printer_id):
-        return await _forward(acct, printer_id, "printer.status")
+        st = await _forward(acct, printer_id, "printer.status")
+        _remember_lanes(acct, printer_id, st)
+        return st
     _local_only(acct)
     printer = _printer(acct, printer_id)
     try:
@@ -1771,11 +1948,66 @@ async def status(printer_id: str, acct: Account = Depends(auth)) -> dict[str, An
     except Exception as e:  # noqa: BLE001
         raise HTTPException(502, f"printer not reachable: {e}")
     _log_temperatures(printer_id, st)
+    _remember_lanes(acct, printer_id, st)
     out = {**st, "kind": printer_kind(st.get("state"))}
     watch_cfg = fw.load_config(settings)
     if watch_cfg.configured:
         out["watch"] = WATCHER.state(printer_id, watch_cfg)     # AI failure detection (0.23.0)
     return out
+
+
+# ---------- last known lanes (0.50.0): slots can be chosen while the printer is off ----------
+KNOWN_LANES_DIR = "printer-lanes"
+
+
+def _known_lanes_file(acct: Account, printer_id: str) -> Path | None:
+    if not acct.settings.config_dir or not re.fullmatch(r"[A-Za-z0-9_.-]+", printer_id):
+        return None
+    return Path(acct.settings.config_dir) / KNOWN_LANES_DIR / f"{printer_id}.json"
+
+
+def _remember_lanes(acct: Account, printer_id: str, st: Any) -> None:
+    """Keep the lanes of every status that has some; a printer without a filament system never writes the file."""
+    lanes = st.get("lanes") if isinstance(st, dict) else None
+    path = _known_lanes_file(acct, printer_id)
+    if not lanes or path is None:
+        return
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError):
+        old = None
+    now = time.time()
+    if old and old.get("lanes") == lanes and now - float(old.get("seen_at") or 0) < 60:
+        return                                          # the printers tab asks every few seconds
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"lanes": lanes, "seen_at": now}))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _known_lanes(acct: Account, printer_id: str) -> dict[str, Any] | None:
+    path = _known_lanes_file(acct, printer_id)
+    try:
+        data = json.loads(path.read_text()) if path else None
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("lanes"), list) else None
+
+
+@app.get("/api/printers/{printer_id}/lanes")
+async def printer_lanes(printer_id: str, acct: Account = Depends(auth)) -> dict[str, Any]:
+    """The printer's lanes (slots) for the slot choice: live when it answers, else the last ones seen (`live` false,
+    `seen_at` = when). `lanes` is empty for printers without a filament system and before the first status."""
+    _printer(acct, printer_id)
+    try:
+        st = await asyncio.wait_for(status(printer_id, acct), 10)
+        return {"lanes": st.get("lanes") or [], "live": True, "seen_at": time.time(), "kind": st.get("kind")}
+    except Exception:  # noqa: BLE001 - off, unreachable, phone-only printer in the cloud, bridge offline
+        known = _known_lanes(acct, printer_id) or {}
+        return {"lanes": known.get("lanes") or [], "live": False, "seen_at": known.get("seen_at"), "kind": "offline"}
 
 
 def _log_temperatures(printer_id: str, st: dict[str, Any]) -> None:
@@ -3157,6 +3389,16 @@ def _validate_options(acct: "Account", printer: PrinterConfig, o: OptionsModel) 
     if opts.bed_type and opts.bed_type not in PLATES:
         raise HTTPException(400, f"unknown plate {opts.bed_type!r}")
     s = printer.slicing
+    try:
+        lib = _library() if opts.filament or opts.filaments or opts.process else None
+    except ProfileError:
+        lib = None
+    if lib is not None:                  # old OrcaSlicer names (saved in the apps) -> current ones
+        own = set(_own_presets(acct, printer, "filament", lib))
+        canon = lambda kind, n: n if not n or n in own else lib.canonical(kind, n)  # noqa: E731
+        opts.filament = canon("filament", opts.filament)
+        opts.filaments = [canon("filament", f) for f in opts.filaments] if opts.filaments else opts.filaments
+        opts.process = canon("process", opts.process)
 
     def fits(kind: str, name: str) -> bool:        # only looked up for presets other than the configured ones
         lib = _library()
@@ -3251,6 +3493,11 @@ def job(job_id: str, acct: Account = Depends(auth)) -> dict[str, Any]:
     return _own_job(acct, job_id)
 
 
+class LaneExpect(BaseModel):
+    material: str | None = None
+    color: str | None = None
+
+
 class SendRequest(BaseModel):
     start: bool = True
     confirm: bool = False
@@ -3265,6 +3512,23 @@ class SendRequest(BaseModel):
     # 0.46.0: a switched-off printer with a smart plug set to auto_on is switched on first (printshare/wake.py);
     # without auto_on this changes nothing. Set for OrcaSlicer's "Upload and Print".
     wake: bool = False
+    # 0.50.0: the chosen slots as the app showed them, {"<printer tool>": {"material": "PLA", "color": "#RRGGBB"}}.
+    # Checked right before the start (after switching on): a slot that is empty now or holds another material
+    # stops the print (job error + `slot_problems`); the colour is not checked.
+    expect: dict[str, LaneExpect] | None = None
+
+
+def _expect(req: "SendRequest") -> dict[int, dict[str, Any]]:
+    out: dict[int, dict[str, Any]] = {}
+    for key, val in (req.expect or {}).items():
+        try:
+            tool = int(str(key).lstrip("Tt"))
+        except ValueError:
+            raise HTTPException(400, f"expect: {key!r} is not a tool number")
+        if not 0 <= tool < 64:
+            raise HTTPException(400, f"expect: tool {tool} out of range")
+        out[tool] = val.model_dump()
+    return out
 
 
 @app.post("/api/jobs/{job_id}/send")
@@ -3286,7 +3550,8 @@ async def send(job_id: str, req: SendRequest, acct: Account = Depends(auth)) -> 
         job.update(state="sending", error=None)
         params = {"printer": via[1], "job": job_id, "start": req.start, "confirm": req.confirm,
                   "leveling": req.leveling, "lanes": req.lanes, "spool_id": req.spool_id, "timelapse": req.timelapse,
-                  "wake": req.wake}
+                  "wake": req.wake,
+                  "expect": {k: v.model_dump() for k, v in (req.expect or {}).items()} or None}
 
         async def forward() -> None:
             try:
@@ -3298,9 +3563,12 @@ async def send(job_id: str, req: SendRequest, acct: Account = Depends(auth)) -> 
                     job["timelapse"] = {"state": "recording", "frames": 0}
                 if req.start:
                     job.update(started_at=time.time(), seen_printing=False, progress=None, finished_at=None)
-                job.update(state=(r or {}).get("state") or ("started" if req.start else "uploaded"))
+                job.update(state=(r or {}).get("state") or ("started" if req.start else "uploaded"), decision=None)
+                _push_activity(job)
             except BridgeError as e:
-                job.update(state="sliced", error=f"Sending failed: {e}")
+                job.update(state="sliced", error=f"Sending failed: {e}", decision=None)
+                if req.start:
+                    _push_send_failed(job, str(e))
 
         _spawn(forward())
         return {"job": job_id}
@@ -3310,23 +3578,46 @@ async def send(job_id: str, req: SendRequest, acct: Account = Depends(auth)) -> 
         tools = lane_map.parse_mapping(req.lanes)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    expect = _expect(req)
     power = plug.load(acct.settings.config_dir, result.printer) if req.start and req.wake else None
     wake = power is not None and power.auto_on
     if not wake:
-        await _start_checks(acct, result.printer, tools, req.start)
-    job.update(state="sending", error=None)
+        await _start_checks(acct, result.printer, tools, req.start, expect)
+    job.update(state="sending", error=None, slot_problems=None)
 
     async def worker() -> None:
         if wake:
             # switched off: switch on, wait, then the same checks as above - failures end up in the job, not in a reply
             adapter = get_adapter(_printer(acct, result.printer))
+            job["waking"] = True
+            _push_activity(job)
             try:
                 if await wake_mod.wake(adapter.status, printer_kind, lambda: plug.get_power(power).turn(True),
                                        job["log"].append):
                     job["woken"] = True
-                await _start_checks(acct, result.printer, tools, req.start)
+                job["waking"] = False
+                try:
+                    await _start_checks(acct, result.printer, tools, req.start, expect, job)
+                except HTTPException:
+                    problems = [p for p in job.get("slot_problems") or [] if p.get("problem") in ("material", "empty")]
+                    if not problems or len(problems) != len(job.get("slot_problems") or []):
+                        raise
+                    # 0.51.0: the printer is on now - ask the user (notification) instead of giving up right away
+                    choice = await _await_decision(job, problems)
+                    if choice != "start":
+                        if choice == "timeout" and job.get("woken"):
+                            with contextlib.suppress(Exception):
+                                await plug.get_power(power).turn(False)    # switched on for this print: off again
+                                job["log"].append("Nobody answered - the printer was switched off again")
+                        raise HTTPException(409, lane_map.describe(problems[0]) + (
+                            " - nobody answered within 10 minutes" if choice == "timeout" else " - cancelled"))
+                    job["log"].append("Started anyway after the user confirmed the other material")
+                    job["slot_problems"] = None
+                    await _start_checks(acct, result.printer, tools, req.start, None, job)
             except (wake_mod.WakeError, HTTPException) as e:
-                job.update(state="sliced", error=f"Not started: {e.detail if isinstance(e, HTTPException) else e}")
+                job.update(state="sliced", waking=False, decision=None,
+                           error=f"Not started: {e.detail if isinstance(e, HTTPException) else e}")
+                _push_send_failed(job, job["error"])
                 return
         try:
             await send_job(acct.settings, result, req.start, progress=lambda m: job["log"].append(m),
@@ -3341,28 +3632,35 @@ async def send(job_id: str, req: SendRequest, acct: Account = Depends(auth)) -> 
             if req.start:
                 job.update(started_at=time.time(), seen_printing=False, progress=None, finished_at=None)
             job.update(state="started" if req.start else "uploaded", result=result.as_dict())
+            _push_activity(job)
         except Exception as e:  # noqa: BLE001
             # the sliced G-code is still valid: allow another attempt
             job.update(state="sliced", error=f"Sending failed: {e}")
+            if req.start:
+                _push_send_failed(job, str(e))
 
     _spawn(worker())
     return {"job": job_id}
 
 
-async def _start_checks(acct: Account, printer_id: str, tools: dict[int, int], start: bool) -> None:
-    """Before a send: the chosen lanes exist and hold filament, and a start never goes to a busy printer (DR-03)."""
-    if tools:
+async def _start_checks(acct: Account, printer_id: str, tools: dict[int, int], start: bool,
+                        expect: dict[int, dict[str, Any]] | None = None, job: dict[str, Any] | None = None) -> None:
+    """Before a send: the chosen lanes exist and hold filament (and, 0.50.0, still the material (not the colour) the user
+    chose them for), and a start never goes to a busy printer (DR-03)."""
+    if tools or expect:
         try:
-            lanes = (await get_adapter(_printer(acct, printer_id)).status()).get("lanes") or []
+            st = await get_adapter(_printer(acct, printer_id)).status()
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f"printer not reachable: {e}")
-        by_tool = {ln.get("tool"): ln for ln in lanes}
-        for idx, tool in sorted(tools.items()):
-            ln = by_tool.get(tool)
-            if ln is None:
-                raise HTTPException(400, f"the printer has no lane for T{tool}")
-            if start and not ln.get("loaded"):
-                raise HTTPException(409, f"lane {ln.get('id')} (T{tool}) is empty - load filament or choose another lane")
+        lanes = st.get("lanes") or []
+        _remember_lanes(acct, printer_id, st)
+        wanted = {tool: {} for tool in tools.values()}
+        wanted.update(expect or {})
+        problems = lane_map.mismatches(lanes, wanted, start)
+        if problems:
+            if job is not None:
+                job["slot_problems"] = problems
+            raise HTTPException(400 if problems[0]["problem"] == "missing" else 409, lane_map.describe(problems[0]))
     if start:
         # an unreachable printer fails in send_job
         try:
@@ -3548,7 +3846,8 @@ async def print_(req: PrintRequest, acct: Account = Depends(auth)) -> dict[str, 
 
 
 # ---------- web app ----------
-# Cloud: the Expo web build (the same app as on the phone, docs/WEB.md). Home servers: the classic web page (printshare/web).
+# The Expo web build (the same app as on the phone, docs/WEB.md): cloud and home servers. The classic page (printshare/web)
+# is gone since 0.53.0; /classic sends old bookmarks to /.
 WEBAPP_CSP = ("default-src 'self'; "
               # the 3D viewers run in srcdoc iframes (inline module script, three.js from jsdelivr)
               "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
@@ -3564,9 +3863,9 @@ WEBAPP_HEADERS_HOME = {**WEBAPP_HEADERS, "Content-Security-Policy": WEBAPP_CSP.r
 
 
 def _webapp() -> Path | None:
-    """The web app (Expo web build) at /: in the cloud and, since 0.47.0, on home servers too (classic page at
-    /classic). Not on bridge-only containers (no web app in that image) or with `classic_web`."""
-    if settings.bridge_only or (settings.classic_web and not settings.cloud):
+    """The web app (Expo web build) at /: in the cloud and on home servers. Not on bridge-only containers (no web app in
+    that image)."""
+    if settings.bridge_only:
         return None
     d = Path(settings.webapp_dir)
     return d if (d / "index.html").is_file() else None
@@ -3581,8 +3880,15 @@ def _webapp_index(d: Path) -> HTMLResponse:
                         headers={"Cache-Control": "no-cache", **_webapp_headers()})
 
 
-def _classic_page() -> HTMLResponse:
-    return HTMLResponse((WEB / "index.html").read_text(encoding="utf-8"), headers={"Cache-Control": "no-cache"})
+NO_WEBAPP_PAGE = """<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>PocketPrint3D</title><link rel="icon" href="/static/icons/favicon.png">
+<body style="font-family:system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;line-height:1.5">
+<h1>PocketPrint3D</h1>
+<p>The server runs, but its web app is not installed here. The Docker image (Unraid, Home Assistant, docker compose)
+brings it along; when running from source, build it with <code>cd mobile &amp;&amp; npx expo export --platform web</code>
+and point <code>webapp_dir</code> (config.yaml) at the <code>dist</code> folder. The apps work without it.</p>
+<p lang="de">Der Server läuft, aber seine Web-App ist hier nicht installiert. Das Docker-Image bringt sie mit; die Apps
+funktionieren auch ohne sie.</p></body></html>"""
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -3592,26 +3898,427 @@ def index(request: Request) -> HTMLResponse:
     d = _webapp()
     if d is not None:
         return _webapp_index(d)
-    return _classic_page()
+    return HTMLResponse(NO_WEBAPP_PAGE, headers={"Cache-Control": "no-cache"})
 
 
-@app.get("/classic", response_class=HTMLResponse)
-def classic_index() -> HTMLResponse:
-    """The classic web page of home servers (settings the app doesn't have yet: power plug, pairing code …)."""
-    if settings.cloud:
-        raise HTTPException(404, "Not Found")
-    return _classic_page()
-
-
-@app.get("/manifest.webmanifest")
-def manifest() -> FileResponse:
-    return FileResponse(WEB / "manifest.webmanifest", media_type="application/manifest+json")
+@app.api_route("/classic", methods=["GET", "HEAD"], include_in_schema=False)
+def classic_index() -> RedirectResponse:
+    """The classic page is retired (0.53.0): everything it had is in the web app now. Old bookmarks land on /."""
+    return RedirectResponse("/", status_code=308)
 
 
 @app.get("/sw.js")
 def service_worker() -> FileResponse:
-    # served from the root so its scope covers the whole app
+    # the classic page's retired service worker: removes its caches and unregisters itself (0.47.0)
     return FileResponse(WEB / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+
+# ---------- push notifications + Live Activities (0.51.0, printshare/push, docs/PUSH.md) ----------
+_RELAY: "push_relay.Relay | None" = None
+_NOTIFIER: "push_notify.Notifier | None" = None
+_PUSH_LOCK = threading.Lock()
+_MAIN_LOOP: asyncio.AbstractEventLoop | None = None
+DECISION_S = 10 * 60          # a job waiting for "check or cancel" (wrong material after switching on) waits this long
+DECISIONS: dict[str, tuple[asyncio.Event, dict[str, Any]]] = {}
+
+
+def _relay() -> "push_relay.Relay | None":
+    """The push relay: only PocketPrint3D Cloud has one (it holds the APNs key)."""
+    global _RELAY
+    if not settings.cloud:
+        return None
+    with _PUSH_LOCK:
+        if _RELAY is None:
+            apns = None
+            if settings.apns_key and settings.apns_key_id and settings.apns_team_id:
+                try:
+                    apns = push_apns.APNs(settings.apns_key, settings.apns_key_id, settings.apns_team_id,
+                                          settings.apns_topic)
+                except (OSError, ValueError) as e:
+                    import logging
+                    logging.getLogger(__name__).error("APNs key not usable: %s", e)
+            _RELAY = push_relay.Relay(Path(settings.cloud_db).parent / "push-relay.db", apns)
+    return _RELAY
+
+
+async def _relay_send(handle: str, secret: str, msg: dict[str, Any]) -> None:
+    """Cloud: straight into the relay. Own servers and bridges: over HTTPS to the configured relay."""
+    relay = _relay()
+    if relay is not None:
+        try:
+            await relay.send(handle, secret, msg)
+        except push_relay.RelayError as e:
+            if e.status in (404, 410):
+                raise push_notify.RelayGone(e.code) from None
+            raise
+        return
+    if not settings.push_relay or settings.push_relay == "off":
+        raise RuntimeError("push notifications are switched off on this server")
+    async with httpx.AsyncClient(timeout=15) as client:
+        r = await client.post(f"{settings.push_relay}/push/send", json={"handle": handle, "secret": secret, "message": msg},
+                              headers={"User-Agent": f"PocketPrint3D/{app.version}"})
+    if r.status_code in (404, 410):
+        raise push_notify.RelayGone(str(r.status_code))
+    if r.status_code != 200:
+        raise RuntimeError(f"push relay answered {r.status_code}: {r.text[:120]}")
+
+
+def _notifier() -> "push_notify.Notifier":
+    global _NOTIFIER
+    with _PUSH_LOCK:
+        if _NOTIFIER is None:
+            base = Path(settings.cloud_db).parent if settings.cloud else Path(settings.config_dir or ".")
+            _NOTIFIER = push_notify.Notifier(base / "push.db", _relay_send)
+    return _NOTIFIER
+
+
+def _push_enabled() -> bool:
+    return not settings.bridge_only and (settings.cloud or settings.push_relay not in ("", "off"))
+
+
+def _push_run(coro) -> None:
+    """Fire and forget from sync code too (endpoints in the thread pool, the job tracker)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        if _MAIN_LOOP is not None and _MAIN_LOOP.is_running():
+            asyncio.run_coroutine_threadsafe(coro, _MAIN_LOOP)
+        else:
+            coro.close()
+        return
+    _spawn(coro)
+
+
+async def _safe(coro) -> None:
+    try:
+        await coro
+    except Exception:  # noqa: BLE001 - a notification never breaks a print
+        import logging
+        logging.getLogger(__name__).exception("push")
+
+
+def _printer_name(owner: str, printer_id: str) -> str:
+    if owner != "local" and ACCOUNTS is not None:
+        row = next((p for p in ACCOUNTS.printers(owner) if p.get("id") == printer_id), None)
+        return str((row or {}).get("custom_name") or (row or {}).get("name") or printer_id)
+    try:
+        return settings.printer(printer_id).name or printer_id
+    except KeyError:
+        return printer_id
+
+
+def _job_file(job: dict[str, Any]) -> str:
+    name = job.get("printer_file") or Path((job.get("result") or {}).get("gcode") or "").name
+    return Path(name).stem if name else ""
+
+
+def _job_printer(job: dict[str, Any]) -> str:
+    return job.get("printer") or (job.get("result") or {}).get("printer") or ""
+
+
+def _push_event(job: dict[str, Any] | None, event: str, printer: str = "", owner: str | None = None,
+                **fields: Any) -> None:
+    """Tell the account's phones (when they want it) - from anywhere, never blocking. Events in
+    `PICTURE_EVENTS` take a camera picture first when a phone wants pictures (0.54.0)."""
+    if not _push_enabled():
+        return
+    owner = owner or (job or {}).get("owner", "local")
+    printer = printer or (_job_printer(job) if job else "")
+    if job is not None:
+        fields.setdefault("file", _job_file(job))
+    name = _printer_name(owner, printer) if printer else ""
+    n = _notifier()
+    if event in push_notify.PICTURE_EVENTS and printer and n.wants(owner, "snapshots", printer):
+        async def with_picture() -> None:
+            image = await _push_picture(owner, printer)
+            await n.emit(owner, event, job, printer, name, image=image, **fields)
+        _push_run(_safe(with_picture()))
+        return
+    _push_run(_safe(n.emit(owner, event, job, printer, name, **fields)))
+
+
+# camera pictures for notifications (0.54.0): one-time addresses, the random token is the secret (like the ML frames)
+PUSH_IMAGES: dict[str, tuple[float, bytes]] = {}
+PUSH_IMAGE_TTL_S, PUSH_IMAGE_MAX = 15 * 60, 40
+
+
+async def _push_picture(owner: str, printer_id: str) -> str | None:
+    """Take a camera picture for a notification; its server-relative address, or None without a camera."""
+    try:
+        if owner == "local":
+            acct = Account("local", settings)
+        else:
+            user = ACCOUNTS.user(owner) if ACCOUNTS is not None else None
+            if user is None:
+                return None
+            acct = _user_account(user, "")
+        res = await asyncio.wait_for(camera_snapshot(printer_id, w=800, acct=acct), 25)
+        jpeg = bytes(res.body)
+    except Exception:  # noqa: BLE001 - no camera, unreachable, phone-only printer in the cloud: text only
+        return None
+    now = time.time()
+    for tok in [t for t, (at, _) in PUSH_IMAGES.items() if now - at > PUSH_IMAGE_TTL_S]:
+        PUSH_IMAGES.pop(tok, None)
+    while len(PUSH_IMAGES) >= PUSH_IMAGE_MAX:
+        PUSH_IMAGES.pop(next(iter(PUSH_IMAGES)))
+    token = secrets.token_urlsafe(24)
+    PUSH_IMAGES[token] = (now, jpeg)
+    return f"/api/push/image/{token}.jpg"
+
+
+@app.get("/api/push/image/{token}.jpg")
+def push_image(token: str) -> Response:
+    """The camera picture of a notification (15 min; no key: the notification extension has none)."""
+    item = PUSH_IMAGES.get(token) if re.fullmatch(r"[A-Za-z0-9_-]{16,64}", token) else None
+    if item is None or time.time() - item[0] > PUSH_IMAGE_TTL_S:
+        raise HTTPException(404, "no such picture")
+    return Response(item[1], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+def _push_milestones(job: dict[str, Any], status: dict[str, Any] | None) -> None:
+    """First layer done / halfway: a camera picture as a check, only for phones that switched it on."""
+    if not status or not _push_enabled():
+        return
+    owner, printer = job.get("owner", "local"), _job_printer(job)
+    layer, progress = status.get("layer"), status.get("progress")
+    events = []
+    if isinstance(layer, int) and not isinstance(layer, bool) and layer >= 2:
+        events.append("first_layer")
+    if isinstance(progress, (int, float)) and not isinstance(progress, bool) and progress >= 50:
+        events.append("halfway")
+    n = _notifier()
+    for event in events:
+        if not n.sent_already(owner, job["id"], event) and n.wants(owner, "snapshots", printer):
+            _push_event(job, event)
+
+
+def _push_activity(job: dict[str, Any], status: dict[str, Any] | None = None, kind: str | None = None) -> None:
+    if not _push_enabled():
+        return
+    _push_run(_safe(_notifier().activity(job.get("owner", "local"), job, status, kind)))
+
+
+def _push_job_changed(job: dict[str, Any], before: str | None, status: dict[str, Any] | None = None,
+                      kind: str | None = None) -> None:
+    """After a job's state or its printer's status changed: notifications for the transitions, Live Activity update."""
+    state = job.get("state")
+    if state != before and state in ("finished", "cancelled"):
+        _push_event(job, state)
+    if state == "started" and kind in ("paused", "error") and job.get("push_kind") != kind:
+        _push_event(job, kind, once=False)
+    if state == "started":
+        job["push_kind"] = kind if kind in ("paused", "error") else None
+        if kind not in ("paused", "error"):
+            _push_milestones(job, status)
+    _push_activity(job, status, kind)
+
+
+def _push_send_failed(job: dict[str, Any], reason: str) -> None:
+    _push_event(job, "send_failed", once=False, reason=reason.removeprefix("Not started: ")[:160])
+    _push_activity(job)
+
+
+def _push_alert(printer_id: str) -> None:
+    """AI failure detection raised an alert (home server, bridge)."""
+    if settings.bridge and not settings.cloud:
+        _push_run(_safe(BRIDGE_CLIENT.event("watch.alert", {"printer": printer_id})))
+    job = next((j for j in JOBS.values() if j.get("state") == "started" and _job_printer(j) == printer_id
+                and j.get("owner", "local") == "local"), None)
+    _push_event(job, "ai_alert", printer=printer_id, owner="local", once=False)
+
+
+WATCHER.on_alert = _push_alert
+
+
+class PushDevice(BaseModel):
+    handle: str
+    secret: str
+    key: str                                  # 32 random bytes (base64) - the phone decrypts notifications with it
+    platform: str = "ios"
+    lang: str = "de"
+    name: str = ""
+    prefs: dict[str, Any] | None = None
+
+
+class PushDeviceUpdate(BaseModel):
+    prefs: dict[str, Any] | None = None
+    lang: str | None = None
+    name: str | None = None
+    start_handle: str | None = None          # push-to-start of Live Activities ("" removes it)
+    start_secret: str | None = None
+
+
+class PushActivity(BaseModel):
+    handle: str
+    secret: str
+    device: str | None = None
+
+
+class JobDecision(BaseModel):
+    action: str = Field(pattern="^(start|abort)$")
+    confirm: bool = False
+
+
+def _push_or_404() -> "push_notify.Notifier":
+    if not _push_enabled():
+        raise HTTPException(404, "push notifications are switched off on this server")
+    return _notifier()
+
+
+@app.get("/api/push")
+def push_info(acct: Account = Depends(auth)) -> dict[str, Any]:
+    """Where the app registers its tokens, and the phones of this account."""
+    n = _push_or_404()
+    relay = _relay()
+    return {"relay": settings.push_relay if relay is None else None, "relay_here": relay is not None,
+            "available": relay.available if relay is not None else True,
+            "groups": sorted(set(push_notify.GROUPS.values())) + ["activities"],
+            "defaults": push_notify.DEFAULT_PREFS, "devices": n.devices(acct.id)}
+
+
+@app.post("/api/push/devices")
+def push_add_device(req: PushDevice, acct: Account = Depends(auth)) -> dict[str, Any]:
+    try:
+        return _push_or_404().add(acct.id, req.handle, req.secret, req.key, req.name, req.lang, req.platform, req.prefs)
+    except push_notify.PushError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/push/devices/{device_id}")
+def push_update_device(device_id: str, req: PushDeviceUpdate, acct: Account = Depends(auth)) -> dict[str, Any]:
+    start = None if req.start_handle is None else (req.start_handle, req.start_secret or "")
+    try:
+        return _push_or_404().update(acct.id, device_id, req.prefs, req.lang, req.name, start)
+    except KeyError:
+        raise HTTPException(404, "unknown device")
+    except push_notify.PushError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/push/devices/{device_id}")
+def push_remove_device(device_id: str, acct: Account = Depends(auth)) -> dict[str, Any]:
+    try:
+        _push_or_404().remove(acct.id, device_id)
+    except KeyError:
+        raise HTTPException(404, "unknown device")
+    return {"deleted": device_id}
+
+
+@app.post("/api/push/devices/{device_id}/test")
+async def push_test(device_id: str, acct: Account = Depends(auth)) -> dict[str, Any]:
+    try:
+        ok = await _push_or_404().test(acct.id, device_id)
+    except KeyError:
+        raise HTTPException(404, "unknown device")
+    except push_notify.PushError as e:
+        raise HTTPException(410, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"the push relay is not reachable: {e}")
+    return {"sent": ok}
+
+
+@app.post("/api/jobs/{job_id}/live-activity")
+async def job_live_activity(job_id: str, req: PushActivity, acct: Account = Depends(auth)) -> dict[str, Any]:
+    """The phone started a Live Activity for this job (or got one by push-to-start): keep it up to date."""
+    job = _own_job(acct, job_id)
+    n = _push_or_404()
+    try:
+        n.add_activity(acct.id, job_id, req.handle, req.secret, req.device)
+    except push_notify.PushError as e:
+        raise HTTPException(400, str(e))
+    await _safe(n.activity(acct.id, job))
+    return {"state": push_notify.activity_state(job)}
+
+
+@app.post("/api/jobs/{job_id}/decision")
+async def job_decision(job_id: str, req: JobDecision, acct: Account = Depends(auth)) -> dict[str, Any]:
+    """A job waits because a slot holds another material than chosen (after switching the printer on): start anyway
+    (needs confirm, NF-05) or cancel."""
+    job = _own_job(acct, job_id)
+    if job.get("state") != "needs_decision":
+        raise HTTPException(409, f"job is {job.get('state')}, not waiting for a decision")
+    if req.action == "start" and not req.confirm:
+        raise HTTPException(400, "starting a print needs confirm=true")
+    via = _via_bridge(acct, _job_printer(job))
+    if via:
+        try:
+            await HUB.call(via[0], acct.id, "job.decision", {"job": job_id, "action": req.action, "confirm": req.confirm})
+        except BridgeError as e:
+            raise HTTPException(502 if e.code != "unknown_method" else 409,
+                                "the bridge is too old for this - update it" if e.code == "unknown_method" else str(e))
+        job.update(state="sending", decision=None)
+        return {"job": job_id, "state": job["state"]}
+    waiting = DECISIONS.get(job_id)
+    if waiting is None:
+        raise HTTPException(409, "the job no longer waits")
+    waiting[1]["action"] = req.action
+    waiting[0].set()
+    return {"job": job_id, "state": "sending"}
+
+
+async def _await_decision(job: dict[str, Any], problems: list[dict[str, Any]]) -> str:
+    """Wait for the user ("start" / "abort"); "timeout" after DECISION_S."""
+    ev, holder = asyncio.Event(), {}
+    DECISIONS[job["id"]] = (ev, holder)
+    job.update(state="needs_decision", slot_problems=problems,
+               decision={"until": time.time() + DECISION_S, "problems": problems})
+    lang_problem = problems[0]
+    _push_event(job, "decision", once=False, problem_data=lang_problem)
+    _push_activity(job)
+    if settings.bridge and not settings.cloud and (job.get("request") or {}).get("cloud_job"):
+        _push_run(_safe(BRIDGE_CLIENT.event("job.decision", {"job": job["request"]["cloud_job"], "problems": problems,
+                                                             "until": job["decision"]["until"]})))
+    try:
+        await asyncio.wait_for(ev.wait(), DECISION_S)
+        return holder.get("action") or "abort"
+    except asyncio.TimeoutError:
+        return "timeout"
+    finally:
+        DECISIONS.pop(job["id"], None)
+        job["decision"] = None
+        if job.get("state") == "needs_decision":
+            job["state"] = "sending"
+
+
+@app.post("/push/register")
+def push_register(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+    """Relay (cloud): an APNs token → handle + secret. No login: the phone registers before it knows any server."""
+    relay = _relay()
+    if relay is None:
+        raise HTTPException(404, "no push relay here")
+    try:
+        return relay.register(str(body.get("token") or ""), str(body.get("kind") or "device"),
+                              str(body.get("env") or "production"), str(body.get("platform") or "ios"),
+                              _client_ip(request) or "")
+    except push_relay.RelayError as e:
+        raise HTTPException(e.status, {"error": e.code, "message": str(e)})
+
+
+@app.post("/push/send")
+async def push_send(body: dict[str, Any]) -> dict[str, Any]:
+    """Relay (cloud): any PocketPrint3D server sends a message through a handle it got from the phone."""
+    relay = _relay()
+    if relay is None:
+        raise HTTPException(404, "no push relay here")
+    msg = body.get("message")
+    if not isinstance(msg, dict):
+        raise HTTPException(400, {"error": "invalid", "message": "message is missing"})
+    try:
+        return await relay.send(str(body.get("handle") or ""), str(body.get("secret") or ""), msg)
+    except push_relay.RelayError as e:
+        raise HTTPException(e.status, {"error": e.code, "message": str(e)})
+
+
+@app.post("/push/unregister")
+def push_unregister(body: dict[str, Any]) -> dict[str, Any]:
+    relay = _relay()
+    if relay is None:
+        raise HTTPException(404, "no push relay here")
+    try:
+        relay.remove(str(body.get("handle") or ""), str(body.get("secret") or ""))
+    except push_relay.RelayError as e:
+        raise HTTPException(e.status, {"error": e.code})
+    return {"deleted": True}
 
 
 

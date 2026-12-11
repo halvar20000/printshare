@@ -10,7 +10,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import klipper_time, model_info, thumbnails, transform
+from . import klipper_time, model_info, project_fix, thumbnails, transform
 from .config import PrinterConfig, Settings, SlicingConfig
 from .profiles import ProfileLibrary, load_user_preset, write_preset
 from .user_profiles import resolve_preset
@@ -34,8 +34,10 @@ class SliceResult:
 
 
 _TIME_RE = re.compile(r";\s*(?:model printing time|estimated printing time \(normal mode\))\s*[:=]\s*([^;\n]+)")
-_GRAMS_RE = re.compile(r";\s*(?:total filament weight \[g\]|filament used \[g\]|total filament used \[g\])\s*[:=]\s*([\d.]+)")
-_METERS_RE = re.compile(r";\s*(?:total filament length \[mm\]|filament used \[mm\])\s*[:=]\s*([\d.]+)")
+_TOTAL_G_RE = re.compile(r";\s*total filament (?:used|weight) \[g\]\s*[:=]\s*([\d.]+)")
+# per filament on multicolour prints ("2.18, 2.06"): summed when there is no total line
+_GRAMS_RE = re.compile(r";\s*(?:filament used \[g\]|total filament weight \[g\])\s*[:=]\s*([\d., ]+)")
+_METERS_RE = re.compile(r";\s*(?:total filament length \[mm\]|filament used \[mm\])\s*[:=]\s*([\d., ]+)")
 _LAYERS_RE = re.compile(r";\s*total layer number\s*[:=]\s*(\d+)")
 _GRAMS_EACH_RE = re.compile(r";\s*filament used \[g\]\s*=\s*([\d., ]+)")
 
@@ -59,16 +61,27 @@ def _parse_estimates(gcode: Path) -> tuple[str | None, float | None, float | Non
     data = gcode.read_bytes()
     text = data[:200_000].decode("utf-8", "ignore") + "\n" + data[-200_000:].decode("utf-8", "ignore")
     t = _TIME_RE.search(text)
-    g = _GRAMS_RE.search(text)
-    m = _METERS_RE.search(text)
+    total = _TOTAL_G_RE.search(text)
     n = _LAYERS_RE.search(text)
     layers = int(n.group(1)) if n else (data.count(b"\n;LAYER_CHANGE") or None)
+    grams = float(total.group(1)) if total else _sum(_GRAMS_RE.search(text))
+    meters = _sum(_METERS_RE.search(text))
     return (
         t.group(1).strip() if t else None,
-        float(g.group(1)) if g else None,
-        round(float(m.group(1)) / 1000, 2) if m else None,
+        round(grams, 2) if grams is not None else None,
+        round(meters / 1000, 2) if meters is not None else None,
         layers,
     )
+
+
+def _sum(match: "re.Match[str] | None") -> float | None:
+    """All filaments of a multicolour print ("726.06, 683.65"); before 0.52.0 only the first one was reported."""
+    if not match:
+        return None
+    try:
+        return sum(float(v) for v in match.group(1).replace(" ", "").split(",") if v)
+    except ValueError:
+        return None
 
 
 class Slicer:
@@ -165,6 +178,20 @@ class Slicer:
                                   timeout=self.settings.slice_timeout_s)
             log = (proc.stdout or "") + (proc.stderr or "")
             gcode_src = self._find_gcode(work / "out", slicing.plate)
+            warnings: list[str] = []
+            fixes = project_fix.out_of_range(log) if gcode_src is None and source.suffix.lower() == ".3mf" else {}
+            if fixes:
+                # project values outside this OrcaSlicer's ranges (e.g. from Bambu Studio): clamp them, slice again
+                fixed = work / "fixed" / source.name
+                changed = project_fix.clamp_project(source, fixed, fixes)
+                if changed:
+                    cmd = [str(fixed) if c == str(source) else c for c in cmd]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=work,
+                                          timeout=self.settings.slice_timeout_s)
+                    log += "\n--- retry with corrected project settings: " + ", ".join(changed) + "\n"
+                    log += (proc.stdout or "") + (proc.stderr or "")
+                    gcode_src = self._find_gcode(work / "out", slicing.plate)
+                    warnings.append("project settings corrected: " + ", ".join(changed))
             if gcode_src is None:
                 tail = "\n".join(log.strip().splitlines()[-25:])
                 if proc.returncode < 0:   # killed by a signal, e.g. -11 = segmentation fault
@@ -194,7 +221,7 @@ class Slicer:
                          for i in range(len(fs))]
                 per = [{"index": i + 1, "color": colors[i] if i < len(colors) else None, "preset": names[i],
                         "grams": grams[i] if i < len(grams) else None} for i in range(len(fs))]
-            return SliceResult(target, t, g, mtr, layers, log, filaments=per, copies=placed)
+            return SliceResult(target, t, g, mtr, layers, log, warnings=warnings, filaments=per, copies=placed)
         finally:
             if not self.settings.keep_work_files:
                 shutil.rmtree(work, ignore_errors=True)

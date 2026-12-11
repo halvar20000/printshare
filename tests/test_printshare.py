@@ -372,7 +372,9 @@ def test_prusa_qualities_and_library_materials_slice(tmp_path):
     qualities, materials = lib.compatible("process", mk4s), lib.compatible("filament", mk4s)
     assert "0.20mm SPEED @MK4S 0.4" in qualities and "0.15mm STRUCTURAL @MK4S 0.4" in qualities
     assert not [q for q in qualities if "HF" in q or "Elegoo" in q]
-    assert "Prusa Generic PLA @MK4S" in materials and "Generic PETG @System" in materials
+    assert "Generic PLA @Prusa MK4S" in materials and "Generic PETG @System" in materials
+    # OrcaSlicer 2.4's name of that preset still works (renamed in 2.5, `renamed_from`)
+    assert lib.canonical("filament", "Prusa Generic PLA @MK4S") == "Generic PLA @Prusa MK4S"
     assert "Generic PETG @System" in lib.compatible("filament", "Elegoo Centauri Carbon 0.4 nozzle")
     s = _settings(tmp_path)
     s.printers = [PrinterConfig(id="mk4s", type="prusalink", url="http://127.0.0.1",
@@ -441,3 +443,134 @@ def test_thumbnails_for_the_printer_screen(tmp_path):
         assert g.index("; THUMBNAIL_BLOCK_START") < g.index("; EXECUTABLE_BLOCK_START")
     assert found["cc"] == [("thumbnail", "144x144")]
     assert ("thumbnail_QOI", "16x16") in found["mk4s"] and ("thumbnail", "640x480") in found["mk4s"]
+
+
+def test_renamed_presets_keep_working(tmp_path):
+    """OrcaSlicer 2.5 renamed presets and keeps the old names in `renamed_from`: old names resolve to the new preset."""
+    import json as _json
+
+    from printshare.profiles import ProfileLibrary
+    d = tmp_path / "Prusa" / "filament" / "sub"
+    d.mkdir(parents=True)
+    (d / "base.json").write_text(_json.dumps({"name": "Generic PLA @base", "nozzle_temperature": ["215"]}))
+    (d / "new.json").write_text(_json.dumps({"name": "Generic PLA @Prusa MK4S", "inherits": "Old PLA @base",
+                                             "renamed_from": "Prusa Generic PLA @MK4S;Even Older PLA",
+                                             "instantiation": "true"}))
+    (d / "base2.json").write_text(_json.dumps({"name": "Old PLA @base", "renamed_from": "Generic PLA @base",
+                                               "inherits": "Generic PLA @base"}))
+    lib = ProfileLibrary(tmp_path)
+    assert lib.canonical("filament", "Prusa Generic PLA @MK4S") == "Generic PLA @Prusa MK4S"
+    assert lib.canonical("filament", "Even Older PLA") == "Generic PLA @Prusa MK4S"
+    assert lib.canonical("filament", "Generic PLA @base") == "Generic PLA @base"   # still exists: never redirected
+    assert lib.canonical("filament", "unknown") == "unknown"
+    flat = lib.resolve("filament", "Prusa Generic PLA @MK4S")
+    assert flat["name"] == "Generic PLA @Prusa MK4S" and flat["nozzle_temperature"] == ["215"]
+
+
+def test_profile_includes_are_merged(tmp_path):
+    """OrcaSlicer 2.5 keeps the Bambu start/end G-code in `include`d templates: parent, then includes in order,
+    then the preset's own keys (PresetBundle.cpp). Before, the generic `M109 S205` start code reached every P1S."""
+    import json
+
+    from printshare.profiles import ProfileError, ProfileLibrary
+    mdir = tmp_path / "BBL" / "machine"
+    mdir.mkdir(parents=True)
+
+    def put(**d):
+        (mdir / f"{d['name']}.json").write_text(json.dumps({"type": "machine", **d}))
+    put(name="fdm_machine_common", instantiation="false", machine_start_gcode="M109 S205", machine_end_gcode="END0",
+        layer_change_gcode="L0", printer_model="")
+    put(name="P1S template start", instantiation="false", machine_start_gcode="BAMBU START [nozzle_temperature]")
+    put(name="P1S template end", instantiation="false", machine_end_gcode="BAMBU END", layer_change_gcode="L1")
+    put(name="P1S template override", instantiation="false", layer_change_gcode="L2")
+    put(name="P1S 0.4", inherits="fdm_machine_common", instantiation="true", printer_model="Bambu Lab P1S",
+        include=["P1S template start", "P1S template end", "P1S template override"])
+    put(name="P1S 0.4 own end", inherits="P1S 0.4", instantiation="true", machine_end_gcode="MINE")
+    put(name="Loop", inherits="fdm_machine_common", instantiation="true", include="Loop")
+    lib = ProfileLibrary(tmp_path)
+    m = lib.resolve("machine", "P1S 0.4")
+    assert m["machine_start_gcode"] == "BAMBU START [nozzle_temperature]" and m["machine_end_gcode"] == "BAMBU END"
+    assert m["layer_change_gcode"] == "L2"                           # later include wins over an earlier one
+    assert m["name"] == "P1S 0.4" and m["instantiation"] == "true" and "include" not in m
+    child = lib.resolve("machine", "P1S 0.4 own end")              # a child's own key beats its parent's includes
+    assert child["machine_end_gcode"] == "MINE" and child["machine_start_gcode"].startswith("BAMBU START")
+    with pytest.raises(ProfileError, match="loop"):
+        lib.resolve("machine", "Loop")
+
+
+@needs_orca
+def test_bambu_p1s_slices_with_its_own_start_gcode(tmp_path):
+    """P1S + PETG with the real Orca: Bambu's start code (with the material's temperatures), never fdm_machine_common's
+    generic one that heated the nozzle to a fixed 205 °C and printed PETG as spaghetti (seen live 2026-11-28)."""
+    import re
+
+    from printshare.config import JobOptions
+    from printshare.slicer import Slicer
+    s = _settings(tmp_path)
+    s.printers = [PrinterConfig(id="p1s", type="bambu_lan", host="127.0.0.1", password="12345678",
+                                slicing=SlicingConfig(machine="Bambu Lab P1S 0.4 nozzle"))]
+    printer = s.printer("p1s")
+    slicing = JobOptions(filament="Generic PETG @System").apply(printer.slicing)
+    res = Slicer(s).slice(_cube(tmp_path), printer, tmp_path / "out", slicing)
+    gcode = res.gcode_path.read_text()
+    body = gcode.split("; CONFIG_BLOCK_END")[-1]                   # Orca 2.5 puts the settings block first
+    assert ";===== machine: P1S" in body and "Draw the first line" not in body
+    assert "M109 S205" not in body
+    temps = {int(t) for t in re.findall(r"^M10[49] S(\d+)", body, re.M)}
+    assert max(temps) >= 230, temps                                  # PETG temperature reaches the nozzle
+
+
+def test_project_fix_reads_orca_range_errors_and_clamps(tmp_path):
+    """Bambu Studio projects can carry values OrcaSlicer 2.4.2's CLI refuses (seen live: raft_first_layer_expansion -1)."""
+    import json
+    import zipfile
+
+    from printshare import project_fix
+    log = ('warning: x.3mf: value "enabled" for ensure_vertical_shell_thickness is not valid, using "ensure_all"\n'
+           "Param values in 3mf/config error: \n"
+           "raft_first_layer_expansion: -1 not in range [0, 3.40282e+38]\n"
+           "top_shell_layers: 2000 not in range [0, 1000]\n")
+    fixes = project_fix.out_of_range(log)
+    assert fixes == {"raft_first_layer_expansion": (0.0, 3.40282e38), "top_shell_layers": (0.0, 1000.0)}
+    assert project_fix.out_of_range("something else: -1 not in range [0, 1]") == {}
+
+    src, dst = tmp_path / "p.3mf", tmp_path / "fixed" / "p.3mf"
+    with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("3D/3dmodel.model", "<model/>")
+        z.writestr("Metadata/project_settings.config", json.dumps(
+            {"raft_first_layer_expansion": "-1", "top_shell_layers": ["2000"], "wall_loops": "3"}))
+        z.writestr("Metadata/model_settings.config",
+                   '<config><object id="1"><metadata key="raft_first_layer_expansion" value="-1"/></object></config>')
+    assert project_fix.clamp_project(src, dst, fixes) == ["raft_first_layer_expansion", "top_shell_layers"]
+    with zipfile.ZipFile(dst) as z:
+        cfg = json.loads(z.read("Metadata/project_settings.config"))
+        assert (cfg["raft_first_layer_expansion"], cfg["top_shell_layers"], cfg["wall_loops"]) == ("0", ["1000"], "3")
+        assert 'value="0"' in z.read("Metadata/model_settings.config").decode()
+        assert z.read("3D/3dmodel.model") == b"<model/>"
+    assert project_fix.clamp_project(dst, tmp_path / "again.3mf", fixes) == []   # nothing left to fix
+    assert not (tmp_path / "again.3mf").exists()
+
+
+@needs_orca
+def test_slice_project_with_out_of_range_value(tmp_path):
+    """Real OrcaSlicer: a project with raft_first_layer_expansion -1 (as from Bambu Studio) fails with
+    'Param values in 3mf/config error'; the slicer clamps the value and slices again."""
+    import json
+    import zipfile
+
+    from printshare.slicer import Slicer
+    good = _two_colour_3mf(tmp_path)
+    bad = tmp_path / "bambu_project.3mf"
+    with zipfile.ZipFile(good) as zin, zipfile.ZipFile(bad, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.lstrip("/") == "Metadata/project_settings.config":
+                cfg = json.loads(data)
+                cfg["raft_first_layer_expansion"] = "-1"
+                data = json.dumps(cfg).encode()
+            zout.writestr(info, data)
+    s = _settings(tmp_path / "s")
+    printer = PrinterConfig(id="cc", type="elegoo_sdcp", host="127.0.0.1")
+    res = Slicer(s).slice(bad, printer, tmp_path / "out")
+    assert res.gcode_path.is_file(), res.log[-3000:]
+    assert "raft_first_layer_expansion" in " ".join(res.warnings), res.log[-3000:]

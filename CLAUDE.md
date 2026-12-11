@@ -34,14 +34,14 @@ phone ─link─▶ printshare container (Unraid, port 8484) ─▶ Printables G
 | File | Purpose |
 |---|---|
 | `printshare/fetch.py` | parse links, list model files, download (Printables GraphQL `ModelFiles` + `GetDownloadLink`, Thingiverse API w/ token, direct URL, local path for CLI) |
-| `printshare/profiles.py` | index OrcaSlicer system presets (shared `ProfileLibrary.cached`), flatten `inherits`, `compatible()` presets per machine |
+| `printshare/profiles.py` | index OrcaSlicer system presets (JSON from the source tag since 2.5, see below) (shared `ProfileLibrary.cached`), flatten `inherits` + `include`, `compatible()` presets per machine |
 | `printshare/slicer.py` | build machine/process/filament JSON, run Orca CLI, extract G-code + estimates |
 | `printshare/config.py` | `config.yaml` model, `cosmos` machine preset, bed type, `JobOptions` (per-job material/quality/plate/supports/brim/infill/walls) |
 | `printshare/printers/elegoo.py` | stock CC via pycentauri (upload HTTP :80 `/uploadFile/upload` 1 MB chunks, WS :3030 start/status) |
 | `printshare/printers/moonraker.py` | Klipper/COSMOS: tries configured URL, then :7125 |
 | `printshare/pipeline.py` | `prepare_job` (download + slice, queue via `max_parallel_slices`) → `send_job`; `run_job` = both |
 | `printshare/api.py` | FastAPI: app flow `/api/jobs` → review → `/send` (confirm required), options, printer control, PWA files |
-| `printshare/web/` | PWA: `index.html`, `app.js` (plain JS, DE/EN texts), `app.css`, `manifest.webmanifest` (share target), `sw.js`, `icons/` (`scripts/make_icons.py`) |
+| `printshare/web/` | only `sw.js` (unregisters the retired PWA worker) and `icons/` (`scripts/make_icons.py`); the classic PWA was removed in 0.53.0, the web app is the Expo build (docs/WEB.md) |
 | `printshare/cli.py` | `printshare print|files|status|presets|printers|serve` |
 | `tests/` | fake SDCP printer + fake Moonraker (aiohttp); `test_api.py` app flow; preset tests need `ORCA_PROFILES`; real slicing needs `ORCA_ROOT` |
 
@@ -1075,6 +1075,25 @@ phone ─link─▶ printshare container (Unraid, port 8484) ─▶ Printables G
   `print_started: false` (Klippy not ready) no longer reports "started". Tested with fakes only (FakeMoonraker started
   after the HA plug was switched); **not yet with a real Orca, plug or COSMOS**, and Orca's printer agent with a path in
   the host address is untested (its `join_url` keeps the path).
+- **0.53.3 (2026-11-22, Dominique's first real try):** Orca 2.4.2 strips scheme + path from print_host before the Moonraker
+  agent uses it (`MachineObject::dev_id_from_address`, DeviceManager.cpp) → it called `<server>/server/info`, got the web
+  app's HTML, "Invalid JSON response", no filament sync. The Moonraker endpoints now also live at the root; the printer
+  comes from the key (cloud `pp3do_`; own server token = the only printer, else `<token>:<printer id>`). Orca lanes now
+  from `status.lanes` (AFC's own `lane_data` listed loaded T1 as empty), Klipper `print_stats.message` → job `error` on a
+  printer error. That print itself stopped on the COSMOS with "Communication timeout during homing" (Z probe), not ours.
+- **0.53.4 (2026-11-23):** Dominique uses **Orca 2.5's Moonraker host** ("Upload and Print", `src/slic3r/Utils/Moonraker.cpp`),
+  which reads the upload answer at the top level (`item.path`, `print_started`; real Moonraker has no `result` envelope
+  there) and calls `/server/files/roots` first. With our envelope it fell back to the raw name (`60°`, `PLA+`) and
+  posted `/printer/print/start` → 400 "not found" although our `print=true` upload had started the print. Fixed + roots
+  route + a repeated start of an already started file = "ok" (`job["orca_start"]` set before the job leaves `sliced`).
+  Orca 2.5's agent websocket (`/websocket`) still gets 403 (no live status in Orca's Device tab).
+
+## One web page (2026-11-11, server 0.53.0, Dominique)
+- The classic page's last own settings moved into the Expo app: smart plug per printer (`app/power/[id].tsx`, from
+  printer settings), pairing QR (`app/pair-app.tsx`, `react-native-svg` `SvgXml` with the server's segno SVG) and the
+  server's bridge mode (`app/server-bridge.tsx`, polls `/api/bridge` every 3 s), the latter two under Settings → Erweitert
+  (own server). `printshare/web` keeps only `sw.js` + icons; `/classic` → 308 `/`; `classic_web` removed. Checked in
+  Chromium against a local home server with FakeHomeAssistant (entity list, test, save) and an unreachable cloud.
 
 ## Open in PocketPrint3D from SolidCraft (2026-11-02, server 0.48.0)
 - SolidCraft (Rust CAD, now `tangency-labs/solidcraft`, ~13k stars) has "Open with EasyPrint" (`crates/engine/src/easyprint.rs`
@@ -1115,6 +1134,47 @@ phone ─link─▶ printshare container (Unraid, port 8484) ─▶ Printables G
   then `/prepare` with `fileUri`. "Mit PocketPrint3D drucken" = the thing's `/zip`. Discover tab card (Android only).
   **Not yet tried on a phone** (needs a new native build); Thingiverse's real download URLs not verified from here.
 
+## Push notifications + Live Activities (2026-11-11, server 0.51.0, Dominique) – docs/PUSH.md
+- Concept: project file `analysen/konzept-benachrichtigungen-live-activity.md`. `printshare/push/`: `relay.py` (cloud only:
+  APNs token → `pp3dp_` handle + secret, `/push/register|send|unregister`), `apns.py` (HTTP/2 via `h2`, ES256 JWT from the
+  .p8 in env `PRINTSHARE_APNS_*`), `notify.py` (every server: phones in `push.db`, prefs per group, texts DE/EN encrypted
+  with the phone's ChaCha20-Poly1305 key → relay sees no content; Live Activity state = numbers only, throttled 5 %/2 min).
+  Home servers send to `PRINTSHARE_PUSH_RELAY` (default the cloud, `off`). Phone-reached printers get no pushes.
+- "Switch on and print" with another material/empty slot → job `needs_decision` (10 min, notification `SLOT_CHECK`),
+  `POST /api/jobs/{id}/decision` start (confirm) / abort; timeout → plug off again. Bridges forward it (`job.decision`
+  event + method), `job.send` timeout 30 min.
+- **Not verified:** no real APNs key set yet, nothing sent to a real iPhone (APNs only against a fake).
+## Live Activity with more information (2026-11-23, server 0.54.0, Dominique)
+- Concept: project file `analysen/konzept-live-activity-erweitert.md`. Content state + `h` (heating), `tn/tnt/tb/tbt/tc`
+  (°C); updates on any visible change (2 %, one of 24 layer pictures, heating) at most every 60 s, refresh 10 min.
+  The iOS app renders the 24 "printed up to layer X" pictures itself into the App Group (no pictures through APNs).
+- Pref `snapshots` (off): `first_layer` / `halfway` notifications and `finished` with a camera picture
+  (`/api/push/image/<token>.jpg`, 15 min, no auth; the decrypted alert carries `image` + `device`).
+
+## OrcaSlicer 2.5.0 (2026-11-11, server 0.52.0, Dominique asked)
+- **The 2.5 AppImage has no JSON system presets any more**: `resources/profiles/<Vendor>.opc` = own binary format
+  (magic `ZCRO`), only cover PNGs in the vendor folders. The JSON files are still in the source tag
+  (`resources/profiles/<Vendor>/{machine,process,filament}/…`, sub-folders like `machine/ECC/`) → Dockerfile stage
+  `orca-profiles` (sparse git clone of tag `v${ORCA_VERSION}`) copies them into `/opt/orca/resources/profiles/<Vendor>/`
+  next to the .opc files; Orca itself keeps working (checked: identical results). `ORCA_VERSION` is a global ARG.
+- ~750 filament presets renamed (e.g. `Prusa Generic PLA @MK4S` → `Generic PLA @Prusa MK4S`, `Bambu PLA Basic @BBL X1C`
+  for the P1S → `… @BBL P1S 0.4 nozzle` by default), old names in `renamed_from` ("a;b") → `ProfileLibrary.canonical()`,
+  used by `resolve()` (also for `inherits`) and `_validate_options`. 1194 machines (+194), 3259 processes, 7637 filaments.
+- `enable_arc_fitting` changed bool → enum (we don't set it). CLI options we use are unchanged; infill list unchanged.
+- 2.5 counts the purge of colour changes in `filament used [g]` without a prime tower (2.4.2: 0) → copies test checks the
+  per-copy increment. `_parse_estimates` used only the first filament for the total on multicolour prints (fixed in 0.52.0, sums).
+- Benchy, standard profiles, 2.4.2 → 2.5.0: CC stock 35m32s/11.49 g → 35m10s/11.96 g, COSMOS 34m52s/11.36 → 33m49s/11.37,
+  P1S 31m15s/11.29 → 32m03s/11.29, MK4S 1h03m59s/11.43 → 40m16s/11.42. Full suite with the real 2.5: 299 passed.
+- Testing here: this container is Debian 12 again (glibc 2.36, Orca 2.5 needs 2.38) → Ubuntu 24.04 rootfs + proot in the
+  scratchpad (`proot -0` for apt). docker.yml: `publish`/`bridge-publish` only on main, so `gh workflow run docker.yml
+  --ref <branch>` builds and runs the integration tests without touching `:latest`.
+- **`include` (fixed in 0.54.1, 2026-11-28):** 2.5 moved the Bambu machine G-code (start/end/layer change/filament change/
+  time-lapse) into `"<printer> template <key>"` presets listed in `include`; 1551 BBL/Prusa filaments include
+  `fdm_filament_template_*` (variant arrays). Orca (PresetBundle.cpp): parent → each include in order → own keys.
+  `ProfileLibrary.resolve` ignored `include` → every Bambu print got fdm_machine_common's generic start code (`G29`,
+  purge line, fixed `M109 S205`, no other nozzle temperature) - Thomas' P1S .53 printed a PETG Benchy at 205 °C as
+  spaghetti (FAILED at layer 182). Diagnosis: read the job's `.gcode.3mf` from the printer over FTPS (read-only).
+
 ## Local Android builds on Tower (2026-10-01)
 - The EAS free queue can take hours → `bash scripts/android-build-local.sh releases/pocketprint3d-0.1.0-<n>.aab`
   (`eas build --local`, ~15 min first time). JDK 17 + Android SDK (platform 36, build-tools 36.0.0, NDK 27.1.12297006,
@@ -1143,7 +1203,7 @@ Done since the first handover: Unraid install + first prints on both printers (s
 ## Conventions
 - Python ≥ 3.10, English code/comments/docs; user-facing texts German first later (NF-11).
 - Keep printer and model-source integrations as swappable adapters (NF-08).
-- Pin OrcaSlicer version (`ORCA_VERSION` build arg); upgrade only after reference-model tests.
+- Pin OrcaSlicer version (`ORCA_VERSION` build arg, 2.5.0 since 0.52.0); upgrade only after reference-model tests.
 - Never start a print without explicit confirmation from the user (NF-05) — web page currently
   has "Print" and "Upload only"; the app must add a confirmation step.
 - Printables: only on the user's behalf, one model at a time, never re-host files.

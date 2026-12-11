@@ -93,7 +93,7 @@ DELETE /api/printers/{id}   → {"deleted": "werkstatt-cc"}
 `machine` (OrcaSlicer printer profile) is required for `prusalink` / `octoprint`; the Centauri profile is the default
 otherwise. The choices for it (0.15.3):
 ```http
-GET /api/machines   → [{"name": "Prusa MK4S 0.4 nozzle", "vendor": "Prusa"}, …]   (all of Orca 2.4.2, ~1000)
+GET /api/machines   → [{"name": "Prusa MK4S 0.4 nozzle", "vendor": "Prusa"}, …]   (all of the bundled Orca, ~1200 with 2.5.0)
 ```
 The app reaches `prusalink` printers with the user `maker` + the password from the printer screen (or an API key),
 `octoprint` with an API key; both are kept on the phone only. At most 10 printers per account. The address of the printer stays in the app (it finds the printer on
@@ -153,6 +153,20 @@ a fan off while printing (`/adjust`), switching the power off (refused while pri
 - `type`: `elegoo_sdcp` (Centauri Carbon stock firmware), `moonraker` (Klipper, e.g. COSMOS), `prusalink`, `octoprint`.
 - `leveling`: `null` = no per-print bed-leveling switch; `true/false` = the printer's default (show a switch).
 - `power`: a smart plug is set up → offer "switch on" while the printer is offline.
+- `auto_on` (0.50.0): the plug switches a switched-off printer on for a start with `/send` `wake` (OrcaSlicer's "Upload and
+  Print", and the apps' "switch on and print", which they offer only when this is true).
+
+### `GET /api/printers/{id}/lanes` (0.50.0) – slots also while the printer is off
+```json
+{"lanes": [{"id": "CANVAS_1", "tool": 3, "loaded": true, "material": "PLA", "color": "#FFFFFF", …}],
+ "live": false, "seen_at": 1762785000.5, "kind": "offline"}
+```
+- The lanes as in `/status` when the printer answers (`live: true`), else the last ones the server saw in any status
+  (`live: false`, `seen_at` = when; null and `lanes: []` before the first one). Every status with lanes is remembered
+  (`<config dir>/printer-lanes/<id>.json`; in the cloud for printers behind a bridge too). Printers without a filament
+  system always give `[]`. Never an error for an unreachable printer: `200` with `live: false`.
+- For the slot choice before slicing and on the review screen while the printer is off; combine with `/send`
+  `wake` + `expect`.
 
 ### `GET /api/printers/{id}/status`
 Live state; call every 3–10 s while visible. `502` = printer not reachable (off / not on the network).
@@ -178,6 +192,8 @@ Live state; call every 3–10 s while visible. `502` = printer not reachable (of
 - `heaters` with `target: null` = sensor only (e.g. a chamber thermometer). `fans` in %, `lights` on/off,
   `speed` in % (Centauri: one of its modes 50/100/130/160).
 - `camera`: the printer's own URL – **apps use `/camera/...` below instead** (works away from home).
+- `message` (0.53.3, Klipper/COSMOS only): the printer's reason when a print ended in an error (Klipper's
+  `print_stats.message`, e.g. "Error during homing probe: Communication timeout during homing"), else `null`.
 - `spoolman` (0.16.0, Klipper only): Moonraker's own Spoolman link – `{"connected": true, "spool_id": 3}` or `null`
   (not configured). When it is not null, Moonraker books the used filament itself: the app must not book it again
   (see "Spoolman" below). Lanes then carry the `spool_id` AFC assigned to them (`null` = none).
@@ -203,7 +219,7 @@ infill pattern, walls).
 - `own`: uploaded presets of the user (shown first, group "Own profiles").
 - Since 0.15.3 `materials` also lists OrcaSlicer's printer-independent library (`Generic PETG @System`, …) after the
   printer's own materials, and presets that pick their printers by condition (Prusa, CORE One) are included.
-- `infill_patterns` (0.15.2): OrcaSlicer's `sparse_infill_pattern` values (all of Orca 2.4.2, in Orca's order); an app
+- `infill_patterns` (0.15.2): OrcaSlicer's `sparse_infill_pattern` values (all of the bundled Orca, in Orca's order); an app
   may offer a subset. `defaults.infill_pattern`: the quality's pattern (Orca's legacy `zig-zag` is reported as
   `rectilinear`, like Orca reads it), `defaults.infill_line_width`: infill line width in mm (`null` if the preset
   gives it as a percentage) – for a true-to-scale infill preview. Missing on older servers: hide the choice.
@@ -261,7 +277,8 @@ Live ≈ 300 KB/s: use still images away from home. Centauri: 640×360 MJPEG; Kl
 
 `GET|PUT /power/config` carry `auto_on` (0.46.0, default false; PUT without it keeps the stored value): switch the printer
 on for an OrcaSlicer "Upload and Print" (see `/send` `wake`). After switching on, the printer needs ~30–60 s until `/status` answers. The settings (`/power/config`, `/power/test`,
-`/power/entities`) are made on the web page; the token is never returned (`token_set: true/false`).
+`/power/entities`) are made in the app / web app (printer settings → smart plug, since 0.53.0; before only on the classic
+web page); the token is never returned (`token_set: true/false`).
 
 ### Printer profile
 `GET /api/printers/{id}/profile` → `{"machine": "Elegoo Centauri Carbon 0.4 nozzle", "machine_file": null,
@@ -355,7 +372,8 @@ fields `seen_printing`, `progress`, `started_at`, `finished_at`). Who looks: the
 minute for printers behind a bridge, the app for printers on its Wi-Fi (`POST /api/observe {"statuses"}`, same as
 `/api/bookings/observe`). The phone's own sends in the cloud: `POST /api/jobs/{id}/relayed {"start", "file"}` (file =
 name on the printer). A printer still showing the previous run of the same file as finished/cancelled within 10 min of the
-start doesn't end the job (same rule for spool bookings). `finished`/`cancelled` jobs can be sent again (`/send`, `/relayed`).
+start doesn't end the job (same rule for spool bookings). `finished`/`cancelled` jobs can be sent again (`/send`, `/relayed`). A print that ends
+in a printer error (`kind: "error"`) puts the printer's `message` from its status into the job's `error` (0.53.3).
 
 ### `GET /api/jobs/{job}`
 ```json
@@ -369,7 +387,7 @@ start doesn't end the job (same rule for spool bookings). `finished`/`cancelled`
             "sent": {}, "filaments": [], "copies_requested": null, "copies": null},
  "error": null, "created": 1790778079.45, "request": {"link": "…", "printer": "cosmos", "file": null, "options": {…}}}
 ```
-- **`state`**: `slicing` → `sliced` | `error`; after `/send`: `sending` → `uploaded` | `started`
+- **`state`**: `slicing` → `sliced` | `error`; after `/send`: `sending` (→ `needs_decision`, 0.51.0) → `uploaded` | `started`
   (a failed send goes back to `sliced` with `error` set, so the user can try again).
 - `log`: progress lines (English; the apps translate the known ones).
 - `result.filaments` (multicolour): `[{"index", "color", "preset", "grams"}]`.
@@ -402,6 +420,23 @@ start doesn't end the job (same rule for spool bookings). `finished`/`cancelled`
   runs the lane and busy checks and sends. The job stays `sending` meanwhile (log lines say what happens), the answer is
   200 at once, and every failure ends in the job (`state: sliced`, `error: "Not started: …"`), not in the reply. A server
   restart while waiting never starts the print. Without `auto_on` nothing changes. OrcaSlicer's "Upload and Print" sets it.
+- 0.50.0: the apps send `wake: true` too ("switch on and print", offered only when `/api/printers` says `auto_on`), after
+  the usual confirmation (plate empty), then follow the job (`sending` with log lines → `started`, or `sliced` + `error`).
+- `expect` (0.50.0, optional): `{"<printer tool>": {"material": "PLA", "color": "#RRGGBB"}}` = the chosen slots as the
+  app showed them (live or from `/lanes`). Checked right before the start - after switching on, or at once when the
+  printer is on: a slot that is gone, empty, or now holds another material stops the print (the colour is not
+  checked; values a side doesn't know aren't compared). Printer on: `409` with the reason. After switching on: `state: sliced`,
+  `error: "Not started: lane CANVAS_2 (T1) now holds material PETG instead of PLA"` and
+  `slot_problems: [{"tool": 1, "lane": "CANVAS_2", "problem": "missing|empty|material", "expected", "found"}]` on
+  the job (the apps build their own text from it). Through a bridge only the `error` text arrives.
+- 0.51.0: when the printer had to be switched on and every problem is `empty` or `material`, the job does not give up
+  but goes to **`state: needs_decision`** with `decision: {"until": <unix s>, "problems": [...]}` (and `slot_problems`):
+  the printer stays on, the phones get a notification (category `SLOT_CHECK`). `POST /api/jobs/{job}/decision`
+  `{"action": "start", "confirm": true}` starts anyway (only after the app's normal confirmation dialog; `400` without
+  `confirm`), `{"action": "abort"}` stops it (`sliced` + `error`). No answer within 10 min = stopped too, and the plug
+  is switched off again when it was switched on for this print. `409` when the job no longer waits. Through a bridge the
+  cloud job goes to `needs_decision` as well (bridge 0.51.0+; older bridges stop as before). A server restart while
+  waiting = `sliced` (never started).
 - 0.46.0: when the printer answers that it did not start the print (Moonraker `print_started: false`), sending fails
   instead of reporting `started`.
 
@@ -474,9 +509,10 @@ All `409` in the cloud. `server_url` = this server as the ML API container reach
   config.yaml ends all browser sessions. Wrong token → 401 after a short delay. Without a configured token every
   request is allowed as before. Same rules as in the cloud: changes need `X-Requested-With: pocketprint3d`;
   `POST /api/auth/logout` clears the cookie. Bearer / `?token=` for the apps unchanged.
-- `/` = the web app (when `/opt/webapp` exists, i.e. in the Docker image), the classic page moved to `/classic`;
-  config `classic_web: true` / env `PRINTSHARE_CLASSIC_WEB=1` keeps the classic page at `/`. Bridge-only containers
-  are unchanged (status page at `/`). The web app's CSP on home servers allows `connect-src http: https:` (own
+- `/` = the web app (when `/opt/webapp` exists, i.e. in the Docker image; else a short hint page). The classic page
+  is gone since 0.53.0 (its last settings - smart plug, pairing code, bridge mode - are in the web app): `/classic`
+  answers `308` → `/`, `classic_web` / `PRINTSHARE_CLASSIC_WEB` no longer exist; `/sw.js` still unregisters the old
+  service worker. Bridge-only containers are unchanged (status page at `/`). The web app's CSP on home servers allows `connect-src http: https:` (own
   Spoolman on the LAN).
 
 ## Spool bookings in the account (0.29.0, cloud – docs/WEB.md step 2)
@@ -515,15 +551,30 @@ printer's key. PocketPrint3D answers the two OctoPrint calls OrcaSlicer makes:
 Each printer has its own address that OrcaSlicer treats like the printer itself: `http://<server>:8484/orca/<printer id>`
 (cloud: `https://api.pocketprint3d.com/orca/<printer id>`). API key (`X-Api-Key`) = the server's token on an own server,
 the printer's upload key (`pp3do_…`, above) in the cloud; wrong key → 401 (own server) / 403 (cloud).
+
+**Without the path (0.53.3) - the address that works with Orca's Moonraker agent:** OrcaSlicer 2.4.2 strips the path from
+the host address before its Moonraker printer agent uses it (`MachineObject::dev_id_from_address`), so it calls
+`<server>/server/info`, not `<server>/orca/<id>/server/info`. The same Moonraker endpoints therefore also exist at the
+root (`/server/info`, `/server/database/item`, `/server/files/upload`, `/printer/objects/list|query`,
+`/printer/gcode/script`, `/printer/print/start`); the printer comes from the API key: in the cloud the printer's upload
+key; on an own server the token alone (only when the server has exactly one printer, else 409) or
+`<token>:<printer id>` (404 unknown printer). `/orca/<id>/…` accepts `<token>:<printer id>` too. The Octo/Klipper host
+type keeps the path, `/orca/<id>` stays right for it.
 - Host type **Octo/Klipper** ("Upload" / "Upload and Print"): `GET …/api/version`, `POST …/api/files/local` as above.
 - **Moonraker printer agent** of OrcaSlicer 2.4 (Device tab, "Send" / "Print", filament sync):
   `GET …/server/info` (always `klippy_state: "ready"`, so Orca can send while the printer is off),
-  `GET …/server/database/item?namespace=lane_data[&key=laneN]` (filament sync: the printer's own `lane_data` when a
-  Klipper printer has one, else its `status.lanes` in AFC's layout `{"laneN": {"lane": "<tool>", "material", "color",
+  `GET …/server/database/item?namespace=lane_data[&key=laneN]` (filament sync: since 0.53.3 the printer's `status.lanes`
+  (from AFC's lane objects) in AFC's layout, with temperatures/TD/scan time taken from the printer's own `lane_data`
+  entry of the same tool; the printer's own `lane_data` alone only when there are no `status.lanes` - AFC doesn't keep
+  it up to date; before 0.53.3 the printer's own came first) - layout `{"laneN": {"lane": "<tool>", "material", "color",
   "spool_id", …}}`; the last answer is stored in `<config dir>/orca-lanes/<printer>.json` and served while the printer is
-  off; 404 while nothing is known), `POST …/server/files/upload` (multipart `file`, `print`) → `{"result": {"item",
-  "print_started"}}`, `POST …/printer/gcode/script {"script": "SDCARD_PRINT_FILE FILENAME=<name>"}` and
-  `POST …/printer/print/start {"filename"}` (start the newest not-started OrcaSlicer job of that printer with that file;
+  off; 404 while nothing is known), `GET …/server/files/roots` (0.53.4, `{"result": [{"name": "gcodes", "permissions": "rw", …}]}`),
+  `POST …/server/files/upload` (multipart `root`, `file`, `print`) → `{"item": {"path", "root"}, "print_started",
+  "print_queued", "action"}` - top level like Moonraker, no `result` envelope (until 0.53.3 it was wrapped, so
+  OrcaSlicer 2.5 missed `item.path` / `print_started` and sent its own start of a print already started); `item.path`
+  is the stored name (characters outside letters, digits, `. - _ ( )` and space become `_`), `POST …/printer/gcode/script {"script": "SDCARD_PRINT_FILE FILENAME=<name>"}` and
+  `POST …/printer/print/start {"filename"}` (start the newest not-started OrcaSlicer job of that printer with that file - the original or the stored
+  name; a file whose upload already started it within 10 minutes answers "ok" and is not started again (0.53.4);
   every other script → 400: pause/cancel stay in the apps), `GET …/printer/objects/list|query` (Klipper printers that
   are on: the printer's own answer, e.g. Happy Hare's `mmu`; otherwise a small `print_stats` / temperatures status).
 - Every upload becomes a job like above; a start ("Upload and Print", `SDCARD_PRINT_FILE`) is `/send` with
@@ -766,9 +817,9 @@ itself and fills the spool form / picks the matching spool – see `mobile/src/l
 | | |
 |---|---|
 | `GET /api/profiles` | `[{"file": "filament-Meine PLA.json", "kind": "filament", "name": "Meine PLA", "inherits": "Elegoo PLA @ECC"}, …]` (+ `print_start`, `nozzle` for printer presets, `error` if unusable) |
-| `POST /api/profiles?filename=x.json` | body: JSON preset or OrcaSlicer bundle (zip); → list of stored presets; `400` with a reason if Orca 2.4.2 doesn't know the base |
+| `POST /api/profiles?filename=x.json` | body: JSON preset or OrcaSlicer bundle (zip); → list of stored presets; `400` with a reason if the bundled Orca doesn't know the base |
 | `DELETE /api/profiles/{file}` | `400` while a printer uses it |
-| `POST /api/profiles/orca-cloud` `{"link": "https://cloud.orcaslicer.com/b/<code>"}` (0.18.0) | imports a **public** Orca Cloud bundle (**no Orca account**; private bundles only open for whitelisted, logged-in Orca users → `400 "bundle not found or private …"`): `{"bundle": {"name", "author", "version", "updated"}, "imported": [<same as the list above>], "skipped": [{"name", "error"}]}`; presets Orca 2.4.2 can't use are skipped, `400` if none is usable / not a share link / not found |
+| `POST /api/profiles/orca-cloud` `{"link": "https://cloud.orcaslicer.com/b/<code>"}` (0.18.0) | imports a **public** Orca Cloud bundle (**no Orca account**; private bundles only open for whitelisted, logged-in Orca users → `400 "bundle not found or private …"`): `{"bundle": {"name", "author", "version", "updated"}, "imported": [<same as the list above>], "skipped": [{"name", "error"}]}`; presets the bundled Orca can't use are skipped, `400` if none is usable / not a share link / not found |
 
 Orca Cloud: the server reads `GET https://api.orcaslicer.com/api/v1/bundles/share/<code>` (open, found in the
 cloud.orcaslicer.com web app); presets inheriting another preset of the same bundle are merged first, `"type": "printer"`
@@ -833,6 +884,57 @@ DELETE /api/inbox        (auth) {"removed": n}   all entries
 ```
 - `enabled: false` in the cloud, on bridge-only servers and when the folder doesn't exist (older servers: 404).
 - `link` works like an upload: `/api/files`, `/api/jobs` … The app polls every 5 s while its home screen is open.
+
+## Push notifications and Live Activities (0.51.0 – docs/PUSH.md)
+
+Every server (cloud, own server, Home Assistant) sends through the **push relay** of PocketPrint3D Cloud; only the relay
+has the APNs key. The phone registers each APNs token at the relay and gives the returned handle to its server.
+
+Relay (cloud only, no login; `404` elsewhere):
+```
+POST /push/register   {"token": "<APNs token hex>", "kind": "device"|"start"|"activity", "env": "production"|"sandbox",
+                       "platform": "ios"}  → {"handle": "pp3dp_…", "secret": "…"}   60 per IP and hour
+POST /push/send       {"handle", "secret", "message": {...}}  → {"sent": true}   (used by servers)
+POST /push/unregister {"handle", "secret"}
+```
+Errors `{"detail": {"error": "invalid|wrong_handle|unknown_handle|gone|rate_limited|push_unavailable|apns_failed"}}`;
+`404`/`410` = the handle is gone (register again). The same token registered again replaces its old handle.
+`env`: `sandbox` for Xcode builds, `production` for TestFlight / App Store.
+
+Messages (servers → relay): `{"type": "alert", "data": "<base64 ChaCha20-Poly1305 nonce+ciphertext+tag>", "level":
+"active"|"time-sensitive", "category": "SLOT_CHECK"|"AI_ALERT"|null, "thread", "collapse"}` → APNs alert with
+`mutable-content`, fallback text `loc-key: push.fallback`, the blob under `pp3d`. The decrypted blob:
+`{"event", "title", "body", "job", "printer"}` (texts in the phone's language, made by the server).
+`{"type": "activity", "event": "start"|"update"|"end", "state": {"s", "p", "end", "l", "lt", "h", "tn", "tnt", "tb",
+"tbt", "tc"}, "attributes": {"job",
+"printer"} (start only), "stale", "dismiss", "urgent"}` → APNs `liveactivity` push; `attributes-type`
+`PrintActivityAttributes`. `s`: `sending|waking|decision|printing|paused|done|cancelled|error|failed`, `p` 0-100,
+`end` = unix s of the expected end, `l`/`lt` = layer / layers; since 0.54.0 `h` = 1 while heating up before the first
+layer (no `end` then), `tn`/`tnt` nozzle and `tb`/`tbt` bed actual/target, `tc` chamber, whole °C (older relays drop
+these keys). Plain text at the relay → numbers and ids only.
+Decrypted alerts also carry `device` (the phone's device id) and, since 0.54.0, `image` = a server-relative camera picture
+address (`/api/push/image/<token>.jpg`, no auth, 15 min) for `first_layer`, `halfway` and `finished` when the phone
+has `snapshots` on; the notification extension loads it from the server that phone registered with.
+
+Own server / cloud account (auth; `404` on bridge-only servers or with `PRINTSHARE_PUSH_RELAY=off`):
+```
+GET    /api/push   {"relay": "<url to register at>" | null (cloud: this server), "relay_here": bool, "available": bool,
+                    "groups": [...], "defaults": {...}, "devices": [<device>]}
+POST   /api/push/devices        {"handle", "secret", "key": "<32 random bytes base64>", "platform": "ios", "lang": "de",
+                                 "name": "iPhone", "prefs"?}  → <device>   (same handle again = update; max 10)
+PUT    /api/push/devices/{id}   {"prefs"?, "lang"?, "name"?, "start_handle"?, "start_secret"?}  ("" removes push-to-start)
+DELETE /api/push/devices/{id}
+POST   /api/push/devices/{id}/test   → {"sent": true}   410 = the relay forgot the phone (register again)
+POST   /api/jobs/{job}/live-activity {"handle", "secret", "device"?}  → {"state": {...}}   keep this activity updated
+```
+`<device>` = `{"id", "name", "platform", "lang", "prefs", "live_activities", "created", "last_ok", "last_error"}`.
+`prefs` (defaults): `done` true (finished, cancelled), `problems` true (paused, error, ai_alert, send_failed),
+`decisions` true (decision), `info` false (external), `snapshots` false (0.54.0: `first_layer` and `halfway` with a
+camera picture, and the picture on `finished`), `activities` true (push-to-start), `muted` [printer ids].
+Live Activities are updated at every state change right away; otherwise when something visible changed (≥ 2 %, another
+of 24 layer pictures (`l·24/lt`), the heating phase) at most every 60 s, a refresh every 10 min (0.54.0; before: 5 % /
+2 min / 15 min); they end with the job. Push-to-start for prints the phone didn't start (started elsewhere, OrcaSlicer's "Upload and Print" since 0.53.1). Printers the phone reaches itself (cloud
+without a bridge) get no server pushes: no server sees them.
 
 ## Web-page-only endpoints
 Settings that are made on the web page, not in the apps: `/api/printers/{id}/power/config` (GET/PUT/DELETE),

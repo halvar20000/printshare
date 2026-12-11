@@ -73,6 +73,9 @@ class ProfileLibrary:
             raise ProfileError(f"OrcaSlicer profiles directory not found: {self.profiles_dir}")
         # index[kind][name] = path ; vendor-local names win over other vendors
         self._index: dict[str, dict[str, Path]] = {k: {} for k in KINDS}
+        # old name -> current name: OrcaSlicer 2.5 renamed ~750 presets and keeps the old names in `renamed_from`
+        # ("a;b"), so saved choices, config.yaml and uploaded presets (`inherits`) of 2.4 keep working
+        self._renamed: dict[str, dict[str, str]] = {k: {} for k in KINDS}
         for vendor_dir in sorted(p for p in self.profiles_dir.iterdir() if p.is_dir()):
             for kind in KINDS:
                 kdir = vendor_dir / kind
@@ -80,11 +83,18 @@ class ProfileLibrary:
                     continue
                 for f in kdir.rglob("*.json"):
                     try:
-                        name = json.loads(f.read_text(encoding="utf-8")).get("name")
+                        data = json.loads(f.read_text(encoding="utf-8"))
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         continue
+                    name = data.get("name") if isinstance(data, dict) else None
                     if name:
                         self._index[kind].setdefault(name, f)
+                        for old in str(data.get("renamed_from") or "").split(";"):
+                            if old.strip():
+                                self._renamed[kind].setdefault(old.strip(), name)
+        for kind in KINDS:                  # a name that still exists is never redirected
+            for old in [o for o in self._renamed[kind] if o in self._index[kind]]:
+                del self._renamed[kind][old]
         self._raw: dict[Path, dict[str, Any]] = {}
         self._compatible: dict[tuple[str, str], list[str]] = {}
         self._lock = threading.Lock()
@@ -100,16 +110,31 @@ class ProfileLibrary:
             data = self._raw[path] = json.loads(path.read_text(encoding="utf-8"))
         return data
 
+    def canonical(self, kind: str, name: str) -> str:
+        """The current name of a preset (an old OrcaSlicer name is mapped to its new one; unknown names unchanged)."""
+        return name if name in self._index[kind] else self._renamed[kind].get(name, name)
+
     def names(self, kind: str, contains: str = "") -> list[str]:
         c = contains.lower()
         return sorted(n for n in self._index[kind] if c in n.lower())
 
-    def resolve(self, kind: str, name: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Return a flattened preset (parents merged, child wins)."""
+    # keys that describe a preset itself and never travel through an `include`
+    _IDENTITY_KEYS = frozenset({"name", "type", "inherits", "include", "from", "instantiation", "setting_id",
+                                "filament_id", "renamed_from", "alias"})
+
+    def _included(self, kind: str, name: str, stack: tuple[str, ...]) -> dict[str, Any]:
+        """The values an `include`d preset contributes (its own parents and includes merged, identity keys dropped)."""
+        if name in stack:
+            raise ProfileError(f"Include loop at {name!r}")
+        resolved = self._flatten(kind, name, stack + (name,))
+        return {k: v for k, v in resolved.items() if k not in self._IDENTITY_KEYS}
+
+    def _flatten(self, kind: str, name: str, stack: tuple[str, ...] = ()) -> dict[str, Any]:
         chain: list[dict[str, Any]] = []
         seen: set[str] = set()
-        current: str | None = name
+        current: str | None = self.canonical(kind, name)
         while current:
+            current = self.canonical(kind, current)
             if current in seen:
                 raise ProfileError(f"Inheritance loop at {current!r}")
             seen.add(current)
@@ -120,10 +145,24 @@ class ProfileLibrary:
             data = self._load(path)
             chain.append(data)
             current = data.get("inherits") or None
-
         merged: dict[str, Any] = {}
         for layer in reversed(chain):  # base first, leaf last
+            # OrcaSlicer 2.5 (PresetBundle.cpp): parent, then each `include` in the listed order, then the preset's
+            # own keys. Bambu printers keep their start/end/layer/filament-change G-code in such templates - without
+            # them the generic start code of fdm_machine_common (hard-wired `M109 S205`) ended up in every Bambu print.
+            includes = layer.get("include") or []
+            if isinstance(includes, str):
+                includes = [includes]
+            for inc in includes:
+                merged.update(self._included(kind, inc, stack))
             merged.update(layer)
+        merged.pop("include", None)
+        return merged
+
+    def resolve(self, kind: str, name: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return a flattened preset (parents and includes merged, child wins)."""
+        name = self.canonical(kind, name)
+        merged = self._flatten(kind, name)
         merged.pop("inherits", None)
         merged["name"] = name
         merged["type"] = kind
@@ -132,7 +171,6 @@ class ProfileLibrary:
         if overrides:
             merged.update(overrides)
         return merged
-
 
     def machines(self) -> list[dict[str, str]]:
         """Selectable printer presets with their vendor folder, e.g. {"name": "Prusa MK4S 0.4 nozzle", "vendor": "Prusa"}."""
