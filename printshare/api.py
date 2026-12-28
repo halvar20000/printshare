@@ -4105,7 +4105,10 @@ def _push_job_changed(job: dict[str, Any], before: str | None, status: dict[str,
     if state != before and state in ("finished", "cancelled"):
         _push_event(job, state)
     if state == "started" and kind in ("paused", "error") and job.get("push_kind") != kind:
-        _push_event(job, kind, once=False)
+        extra = {}
+        if kind == "paused" and status and isinstance(status.get("pause_reason"), dict):       # 0.55.0
+            extra = {"pause": status["pause_reason"], "layer": status.get("layer")}
+        _push_event(job, kind, once=False, **extra)
     if state == "started":
         job["push_kind"] = kind if kind in ("paused", "error") else None
         if kind not in ("paused", "error"):

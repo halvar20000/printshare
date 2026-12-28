@@ -25,6 +25,7 @@ STALE_DONE_S = 10 * 60
 SENDING = ("sending", "uploading")   # a send of our own is under way: what the printer starts now is ours
 OWN_START_S = 20 * 60                # a start of our own not seen printing yet may carry another name on the printer
 EXTERNAL = "external"
+MAX_PAUSES = 50
 
 
 def printer_file(job: dict[str, Any]) -> str | None:
@@ -49,7 +50,7 @@ def track(job: dict[str, Any], status: dict[str, Any] | None, kind: str | None, 
             job["seen_printing"] = True
             if isinstance(status.get("progress"), (int, float)):
                 job["progress"] = round(float(status["progress"]), 1)
-            return changed
+            return _pauses(job, status, kind, now) or changed
         if kind in ("done", "stopped", "error"):
             # right after the start the printer may still show the previous run of the same file as over
             if not job.get("seen_printing") and now - float(job.get("started_at") or 0) < STALE_DONE_S:
@@ -66,7 +67,33 @@ def track(job: dict[str, Any], status: dict[str, Any] | None, kind: str | None, 
     return False
 
 
+def _pauses(job: dict[str, Any], status: dict[str, Any], kind: str, now: float) -> bool:
+    """Every pause of the print with its reason (0.55.0), so a spool that keeps tangling can be spotted afterwards."""
+    pauses = job.get("pauses") or []
+    current = pauses[-1] if pauses and pauses[-1].get("until") is None else None
+    if kind != "paused":
+        if current is None:
+            return False
+        current["until"] = now
+        return True
+    raw = status.get("pause_reason")
+    reason = {k: str(raw[k])[:300] if isinstance(raw.get(k), str) else None
+              for k in ("code", "text", "lane", "material")} if isinstance(raw, dict) else None
+    if current is not None:
+        if reason is None or current.get("code"):
+            return False
+        current.update(reason)
+        return True
+    layer = status.get("layer")
+    entry = {"at": now, "until": None, "layer": layer if isinstance(layer, int) else None,
+             **(reason or {"code": None, "text": None, "lane": None, "material": None})}
+    job["pauses"] = [*pauses, entry][-MAX_PAUSES:]
+    return True
+
+
 def _end(job: dict[str, Any], state: str, now: float) -> bool:
+    if job.get("pauses") and job["pauses"][-1].get("until") is None:
+        job["pauses"][-1]["until"] = now
     job.update(state=state, finished_at=now)
     if state == "finished":
         job["progress"] = 100.0

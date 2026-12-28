@@ -1140,6 +1140,15 @@ phone ─link─▶ printshare container (Unraid, port 8484) ─▶ Printables G
 - Pref `snapshots` (off): `first_layer` / `halfway` notifications and `finished` with a camera picture
   (`/api/push/image/<token>.jpg`, 15 min, no auth; the decrypted alert carries `image` + `device`).
 
+## Why a print paused (2026-12-28, server 0.55.0, Dominique)
+- COSMOS pauses by itself on a filament tangle / fallen front cover: `gcode_button toolhead_tangle_detection` /
+  `toolhead_front_cover_detection` → `RESPOND` text + `PAUSE`; `print_stats.message` stays empty. `printshare/pause_reason.py`
+  puts the reason together: triggered sensor, then Moonraker's `/server/gcode_store` (only messages since the printer was
+  last seen printing, printer's clock from the HTTP Date header), then AFC's error. Found once per pause and kept.
+- Status `pause_reason`, job `pauses` (history), push texts `notify.PAUSE_TEXT`, Live Activity key `r`. Read from the COSMOS
+  and AFC sources, tested with FakeMoonraker; **not yet seen with a real tangle.** Not in the apps' own Wi-Fi clients (cloud
+  without a bridge): they show "paused" as before.
+
 ## OrcaSlicer 2.5.0 (2026-11-11, server 0.52.0, Dominique asked)
 - **The 2.5 AppImage has no JSON system presets any more**: `resources/profiles/<Vendor>.opc` = own binary format
   (magic `ZCRO`), only cover PNGs in the vendor folders. The JSON files are still in the source tag

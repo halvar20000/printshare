@@ -6,6 +6,7 @@ import { ActivityIndicator, Alert, Platform, Pressable, RefreshControl, Text, Vi
 
 import { BookingCard, bookedText } from "@/components/bookings";
 import { CameraImage } from "@/components/camera";
+import { PauseInfo } from "@/components/pause";
 import { WatchInfo } from "@/components/watch";
 
 import { Badge, Banner, Button, Card, Empty, ProgressBar, Screen } from "@/components/ui";
@@ -218,6 +219,7 @@ export default function Printers() {
                 ))}
               </View>
             ) : null}
+            {kind === "paused" && s?.pause_reason ? <PauseInfo reason={s.pause_reason} /> : null}
             {s?.watch ? (
               <WatchInfo printer={p.id} watch={s.watch} busy={acting} onMute={() => muteWatch(p)}
                 onPause={() => control(p, "pause")} />

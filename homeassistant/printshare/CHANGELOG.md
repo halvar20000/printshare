@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.55.0
+- Klipper printers with COSMOS (Centauri Carbon + CANVAS): a paused print says why - filament tangled, front cover fell
+  off, out of filament or an AFC error, with the layer and the slot. Shown in the notification, on the printer card and
+  in the iPhone's Live Activity (app 0.9.23). Paused by hand or an unknown reason: "Print paused" as before.
+- Every print keeps a list of its pauses (time, layer, reason, slot), so a spool that keeps tangling stands out.
+- With a bridge, the bridge needs this version too.
+
 ## 0.54.3
 - 3MF projects from Bambu Studio / MakerWorld slice again when they carry a setting outside OrcaSlicer's allowed
   range (seen: `raft_first_layer_expansion = -1`, error "Param values in 3mf/config error", exit 238). The value is

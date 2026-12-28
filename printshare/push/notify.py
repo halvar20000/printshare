@@ -79,6 +79,23 @@ PROBLEM_TEXT = {
     "missing": {"de": "Slot {slot} fehlt.", "en": "Slot {slot} is missing."},
 }
 
+# title and body of a "paused" notification whose reason is known (0.55.0); {where} = " at layer 84", {slot} = "slot 2 (PLA)"
+PAUSE_TEXT: dict[str, dict[str, tuple[str, str]]] = {
+    "tangle": {"de": ("Filament verheddert", "{printer} hat {file}{where} angehalten. Prüfe {slot} und setze den Druck "
+                                             "dann fort."),
+               "en": ("Filament tangled", "{printer} paused {file}{where}. Check {slot}, then resume the print.")},
+    "cover": {"de": ("Frontabdeckung abgefallen", "{printer} hat {file}{where} angehalten. Setze die Abdeckung am "
+                                                  "Druckkopf wieder auf und setze den Druck dann fort."),
+              "en": ("Front cover fell off", "{printer} paused {file}{where}. Put the toolhead cover back on, then resume "
+                                             "the print.")},
+    "runout": {"de": ("Filament leer", "{printer} hat {file}{where} angehalten. Lege Filament nach ({slot}) und setze den "
+                                       "Druck dann fort."),
+               "en": ("Out of filament", "{printer} paused {file}{where}. Load new filament ({slot}), then resume the "
+                                         "print.")},
+    "error": {"de": ("Druck pausiert", "{printer} hat {file}{where} angehalten: {reason}"),
+              "en": ("Print paused", "{printer} paused {file}{where}: {reason}")},
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS push_devices (
   id TEXT PRIMARY KEY, owner TEXT NOT NULL, handle TEXT NOT NULL, secret TEXT NOT NULL, key TEXT NOT NULL,
@@ -132,6 +149,28 @@ def text(event: str, lang: str, **fields: Any) -> tuple[str, str]:
     return title, re.sub(r"\s+", " ", body).strip()[:300]
 
 
+def pause_text(reason: dict[str, Any], lang: str, layer: Any = None, **fields: Any) -> tuple[str, str] | None:
+    """Notification of a pause with a known reason, None = use the general text."""
+    lang = _lang(lang)
+    code = reason.get("code")
+    if code not in PAUSE_TEXT or (code == "error" and not reason.get("text")):
+        return None
+    m = re.search(r"(\d+)$", str(reason.get("lane") or ""))
+    slot = f"Slot {m.group(1)}" if m else {"de": "die Spule", "en": "the spool"}[lang]
+    if m and lang == "en":
+        slot = slot.lower()
+    if m and reason.get("material"):
+        slot += f" ({reason['material']})" if code != "runout" else f", {reason['material']}"
+    if not m and code == "runout":
+        slot = {"de": "Spule", "en": "spool"}[lang]
+    where = {"de": f" bei Schicht {layer}", "en": f" at layer {layer}"}[lang] \
+        if isinstance(layer, int) and not isinstance(layer, bool) and layer > 0 else ""
+    title, body = PAUSE_TEXT[code][lang]
+    body = body.format(printer=fields.get("printer") or "", file=fields.get("file") or "", where=where, slot=slot,
+                       reason=reason.get("text") or "")
+    return title, re.sub(r"\s+", " ", body).strip()[:300]
+
+
 def _thread(printer: str) -> str:
     return "p" + hashlib.sha256(printer.encode()).hexdigest()[:12]
 
@@ -155,6 +194,9 @@ def activity_state(job: dict[str, Any], status: dict[str, Any] | None = None, ki
     p = status.get("progress")
     p = float(p) if isinstance(p, (int, float)) and not isinstance(p, bool) else float(job.get("progress") or 0)
     out: dict[str, Any] = {"s": {"paused": "paused", "error": "error"}.get(kind or "", "printing"), "p": round(p)}
+    reason = status.get("pause_reason")
+    if out["s"] == "paused" and isinstance(reason, dict) and isinstance(reason.get("code"), str):
+        out["r"] = reason["code"]            # 0.55.0; the relay only passes the codes it knows
     remaining = status.get("time_remaining_s")
     elapsed = status.get("print_duration_s")
     if not isinstance(remaining, (int, float)) and isinstance(elapsed, (int, float)) and 2 <= p < 100:
@@ -380,7 +422,10 @@ class Notifier:
             problem = extra.pop("problem_data", None)
             if isinstance(problem, dict):
                 extra["problem"] = problem_text(problem, row["lang"])
-            title, body = text(event, row["lang"], printer=printer_name or printer, **extra)
+            pause, layer = extra.pop("pause", None), extra.pop("layer", None)
+            title, body = (pause_text(pause, row["lang"], layer, printer=printer_name or printer, **extra)
+                           if isinstance(pause, dict) else None) \
+                or text(event, row["lang"], printer=printer_name or printer, **extra)
             data = {"event": event, "title": title, "body": body, "job": job_id or None, "printer": printer or None,
                     "device": row["id"]}
             if image and event in PICTURE_EVENTS and prefs.get("snapshots"):
@@ -426,7 +471,7 @@ class Notifier:
         sent = 0
         f = frame(state)
         for row in rows:
-            shown = state["s"] + (":h" if state.get("h") else "")
+            shown = state["s"] + (":h" if state.get("h") else "") + (f":{state['r']}" if state.get("r") else "")
             changed = shown != row["last_s"]
             visible = (row["last_p"] is None or abs(state.get("p", 0) - row["last_p"]) >= PROGRESS_STEP
                        or f != row["last_f"] or bool(state.get("h")))

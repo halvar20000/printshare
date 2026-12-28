@@ -194,6 +194,10 @@ Live state; call every 3–10 s while visible. `502` = printer not reachable (of
 - `camera`: the printer's own URL – **apps use `/camera/...` below instead** (works away from home).
 - `message` (0.53.3, Klipper/COSMOS only): the printer's reason when a print ended in an error (Klipper's
   `print_stats.message`, e.g. "Error during homing probe: Communication timeout during homing"), else `null`.
+- `pause_reason` (0.55.0, Klipper/COSMOS only): why the print is paused, `null` = not paused or unknown (e.g. paused by
+  hand): `{"code": "tangle"|"cover"|"runout"|"error", "text": <the printer's message, English>|null, "lane":
+  <id in lanes>|null, "material": "PLA"|null}`. Put together from COSMOS's sensors, the console history and AFC's error
+  (`printshare/pause_reason.py`); treat unknown codes like `error`.
 - `spoolman` (0.16.0, Klipper only): Moonraker's own Spoolman link – `{"connected": true, "spool_id": 3}` or `null`
   (not configured). When it is not null, Moonraker books the used filament itself: the app must not book it again
   (see "Spoolman" below). Lanes then carry the `spool_id` AFC assigned to them (`null` = none).
@@ -374,6 +378,8 @@ minute for printers behind a bridge, the app for printers on its Wi-Fi (`POST /a
 name on the printer). A printer still showing the previous run of the same file as finished/cancelled within 10 min of the
 start doesn't end the job (same rule for spool bookings). `finished`/`cancelled` jobs can be sent again (`/send`, `/relayed`). A print that ends
 in a printer error (`kind: "error"`) puts the printer's `message` from its status into the job's `error` (0.53.3).
+`pauses` (0.55.0, missing before the first pause): every pause seen, oldest first, at most 50: `{"at", "until" (unix s,
+null = still paused), "layer", "code", "text", "lane", "material"}`; `code` null = reason unknown.
 
 ### `GET /api/jobs/{job}`
 ```json
@@ -906,12 +912,13 @@ Messages (servers → relay): `{"type": "alert", "data": "<base64 ChaCha20-Poly1
 `mutable-content`, fallback text `loc-key: push.fallback`, the blob under `pp3d`. The decrypted blob:
 `{"event", "title", "body", "job", "printer"}` (texts in the phone's language, made by the server).
 `{"type": "activity", "event": "start"|"update"|"end", "state": {"s", "p", "end", "l", "lt", "h", "tn", "tnt", "tb",
-"tbt", "tc"}, "attributes": {"job",
+"tbt", "tc", "r"}, "attributes": {"job",
 "printer"} (start only), "stale", "dismiss", "urgent"}` → APNs `liveactivity` push; `attributes-type`
 `PrintActivityAttributes`. `s`: `sending|waking|decision|printing|paused|done|cancelled|error|failed`, `p` 0-100,
 `end` = unix s of the expected end, `l`/`lt` = layer / layers; since 0.54.0 `h` = 1 while heating up before the first
 layer (no `end` then), `tn`/`tnt` nozzle and `tb`/`tbt` bed actual/target, `tc` chamber, whole °C (older relays drop
-these keys). Plain text at the relay → numbers and ids only.
+these keys); since 0.55.0 `r` = why it is paused (`tangle|cover|runout|error`, other values are dropped). Plain text at
+the relay → numbers, codes and ids only.
 Decrypted alerts also carry `device` (the phone's device id) and, since 0.54.0, `image` = a server-relative camera picture
 address (`/api/push/image/<token>.jpg`, no auth, 15 min) for `first_layer`, `halfway` and `finished` when the phone
 has `snapshots` on; the notification extension loads it from the server that phone registered with.

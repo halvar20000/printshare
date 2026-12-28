@@ -183,10 +183,12 @@ class FakeMoonraker:
             "temperature_sensor chamber": {"temperature": 31.5},
             "configfile": {"settings": {"extruder": {"max_temp": 320}, "heater_bed": {"max_temp": 110}}},
         }
+        objs.update(getattr(self, "extra", {}))
         if self.recorded:
             objs.update({o: self.recorded["status"].get(o, {}) for o in self.recorded["objects"]})
         if self.afc:
             objs["AFC"] = {"current_load": "lane1", "lanes": list(AFC_LANES), "units": ["CANVAS CANVAS_1"]}
+            objs["AFC"].update(getattr(self, "afc_error", None) or {})
             objs.update({f"AFC_stepper {name}": dict(ln, name=name) for name, ln in AFC_LANES.items()})
         return objs
 
@@ -203,6 +205,9 @@ class FakeMoonraker:
             "extruder": {"temperatures": [20 + i * 0.15 for i in range(n)], "targets": [200.0] * n},
             "heater_bed": {"temperatures": [20 + i * 0.03 for i in range(n)], "targets": [60.0] * n},
             "temperature_sensor chamber": {"temperatures": [25.0] * n}}})
+
+    async def gcode_store(self, request: web.Request) -> web.Response:
+        return web.json_response({"result": {"gcode_store": getattr(self, "console", [])}})
 
     async def webcams_list(self, request: web.Request) -> web.Response:
         return web.json_response({"result": {"webcams": self.webcams}})
@@ -247,6 +252,7 @@ class FakeMoonraker:
         app.router.add_get("/server/webcams/list", self.webcams_list)
         app.router.add_post("/printer/gcode/script", self.gcode_script)
         app.router.add_get("/server/temperature_store", self.temperature_store)
+        app.router.add_get("/server/gcode_store", self.gcode_store)
         app.router.add_get("/webcam/", self.webcam)
         app.router.add_get("/server/spoolman/status", self.spoolman_status)
         app.router.add_post("/server/spoolman/spool_id", self.spoolman_spool)

@@ -6,6 +6,7 @@ import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Platform, Pressable, Switch, Text, View } from "react-native";
 
+import { PauseList } from "@/components/pause";
 import { Banner, Button, Card, Divider, Empty, PickerSheet, Row, Screen, Section, Stat, tap } from "@/components/ui";
 import { errorText, friendlyError, isExternal, WEB_APP, type Job, type KnownLanes, type Printer, type PrinterKind, type PrinterStatus,
   type SlotProblem } from "@/lib/api";
@@ -569,6 +570,7 @@ export default function JobScreen() {
             </View>
           </Card>
         ) : null}
+        <PauseList pauses={job.pauses} />
         <Section title={t("details")}>
           <Row label={t("printer")} value={printerNames[printerId ?? ""] ?? printerId ?? "–"} />
           <Divider />
@@ -651,6 +653,7 @@ export default function JobScreen() {
         <Text style={{ color: c.text, fontSize: 28, fontWeight: "800", marginBottom: 4 }}>{t("reviewTitle")}</Text>
       )}
       <Text style={{ color: c.sub, fontSize: 15, marginBottom: 16 }} numberOfLines={2}>{name}</Text>
+      {done ? <PauseList pauses={job.pauses} /> : null}
 
       {actionError ? <Banner kind="error" text={actionError} /> : null}
       {waking || (job.state === "sending" && wakeNeeded) ? <Banner kind="info" icon="power" text={wakeStep(job.log)} /> : null}
