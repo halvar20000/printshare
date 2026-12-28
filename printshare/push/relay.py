@@ -33,7 +33,8 @@ HANDLE_RE = re.compile(r"^pp3dp_[A-Za-z0-9_-]{22,40}$")
 MAX_BLOB = 3000                    # base64 of the encrypted notification (APNs payloads are at most 4 KB)
 # 0.54.0: `h` heating (1), temperatures in whole °C: `tn`/`tnt` nozzle, `tb`/`tbt` bed, `tc` chamber
 STATE_KEYS = {"s": str, "p": (int, float), "end": int, "l": int, "lt": int, "h": int,
-              "tn": int, "tnt": int, "tb": int, "tbt": int, "tc": int}
+              "tn": int, "tnt": int, "tb": int, "tbt": int, "tc": int, "r": str}
+PAUSE_CODES = ("tangle", "cover", "runout", "error")    # 0.55.0: `r`, why a print is paused
 STATES = ("sending", "waking", "decision", "printing", "paused", "done", "cancelled", "error", "failed")
 LEVELS = ("passive", "active", "time-sensitive")
 # per handle and hour; Live Activities have Apple's own budget on top (priority 10 counts, 5 doesn't)
@@ -78,6 +79,8 @@ def activity_state(state: Any) -> dict[str, Any]:
         out[key] = val
     if out.get("s") not in STATES:
         raise RelayError(400, "invalid", "state.s is unknown")
+    if out.get("r") not in PAUSE_CODES:
+        out.pop("r", None)
     if isinstance(out.get("p"), (int, float)):
         out["p"] = max(0, min(100, round(float(out["p"]))))
     return out

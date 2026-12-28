@@ -166,7 +166,13 @@ export type ServerBridge = { enabled: boolean; state: string; code: string | nul
 export type ReaderKey = { enabled: boolean; url: string; created?: number; last_used?: number | null };
 export type FilamentAction = { action: "load" | "unload" | "set"; slot?: number; material?: string; color?: string;
   temp?: number; confirm?: boolean };
+/** server 0.55.0, Klipper: why the print is paused; `lane` = id of the slot concerned */
+export type PauseReason = {
+  code: "tangle" | "cover" | "runout" | "error" | (string & {}); text: string | null; lane: string | null;
+  material: string | null;
+};
 export type PrinterStatus = {
+  pause_reason?: PauseReason | null;
   state: string | null; kind: PrinterKind; file?: string | null; progress?: number;
   layer?: number | null; layers?: number | null; print_duration_s?: number | null; time_remaining_s?: number | null;
   nozzle?: number | null; nozzle_target?: number | null; bed?: number | null; bed_target?: number | null;
@@ -234,6 +240,9 @@ export type Job = {
   timelapse?: { state: "recording" | "rendering" | "ready" | "failed"; frames: number; error?: string | null; size?: number };
   /** % of a started print, as last seen by the server (0.33.0) */
   progress?: number | null;
+  /** server 0.55.0: every pause of the print (unix s; `until` null = still paused, `code` null = reason unknown) */
+  pauses?: { at: number; until: number | null; layer: number | null; code: string | null; text: string | null;
+             lane: string | null; material: string | null }[] | null;
   /** server 0.50.0: the chosen slots didn't fit any more right before the start */
   slot_problems?: SlotProblem[] | null;
   /** server 0.51.0: after switching on a slot didn't fit - the printer waits for the user until `until` (unix s) */

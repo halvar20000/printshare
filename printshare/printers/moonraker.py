@@ -6,19 +6,35 @@ Moonraker installs listen on 7125. We try the configured URL first, then :7125.
 from __future__ import annotations
 
 import re
+import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from .. import motion
+from .. import motion, pause_reason
 from ..camera import Camera
 from ..config import PrinterConfig
 
 
 class MoonrakerError(RuntimeError):
     pass
+
+
+# per printer address (adapters are created anew for every request): when it was last seen printing (printer's clock),
+# and the reason found for the current pause
+_LAST_PRINTING: dict[str, float] = {}
+_PAUSE: dict[str, dict[str, Any] | None] = {}
+
+
+def _printer_time(r: httpx.Response) -> float:
+    """The printer's clock (HTTP Date header): the console history carries its times, not ours."""
+    try:
+        return parsedate_to_datetime(r.headers["date"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return time.time()
 
 
 class Moonraker:
@@ -108,7 +124,9 @@ class Moonraker:
             base = await self._resolve_base(client)
             objects = await self._objects(client, base)
             ctl = control_objects(objects)
+            buttons = pause_reason.buttons(objects)
             wanted = {"print_stats", "display_status", "extruder", "heater_bed", "virtual_sdcard", "gcode_move",
+                      *buttons.values(),
                       *ctl["heaters"].values(), *ctl["fans"].values(), *ctl["lights"].values(), *ctl["sensors"].values()}
             r = await client.get(
                 f"{base}/printer/objects/query",
@@ -120,6 +138,7 @@ class Moonraker:
             st = r.json()["result"]["status"]
             lanes = await self._lanes(client, base, objects)
             spoolman = await self._spoolman(client, base)
+            reason = await self._pause_reason(client, base, objects, buttons, st, lanes, _printer_time(r))
         ps = st.get("print_stats", {})
         info = ps.get("info") or {}
         return {
@@ -131,6 +150,8 @@ class Moonraker:
             "print_duration_s": ps.get("print_duration"),
             # Klipper's reason when a print ended in an error ("Error during homing probe: …"), "" otherwise
             "message": ps.get("message") or None,
+            # why the print is paused (0.55.0), null when unknown or not paused
+            "pause_reason": reason,
             "nozzle": st.get("extruder", {}).get("temperature"),
             "nozzle_target": st.get("extruder", {}).get("target"),
             "bed": st.get("heater_bed", {}).get("temperature"),
@@ -140,6 +161,37 @@ class Moonraker:
             "spoolman": spoolman,
             **control_status(st, ctl),
         }
+
+    async def _pause_reason(self, client: httpx.AsyncClient, base: str, objects: list[str], buttons: dict[str, str],
+                            st: dict[str, Any], lanes: list[dict[str, Any]], now: float) -> dict[str, Any] | None:
+        """Reason of the current pause (see pause_reason.py), found once per pause and then kept."""
+        state = (st.get("print_stats") or {}).get("state")
+        if state != "paused":
+            _PAUSE.pop(base, None)
+            if state == "printing":
+                _LAST_PRINTING[base] = now
+            else:
+                _LAST_PRINTING.pop(base, None)
+            return None
+        if base in _PAUSE:
+            return _PAUSE[base]
+        reason = pause_reason.from_status(st, buttons)
+        since = _LAST_PRINTING.get(base)
+        try:
+            if reason is None and since is not None:       # else (server just started) old messages can't be told apart
+                r = await client.get(f"{base}/server/gcode_store", params={"count": 200}, headers=self.headers)
+                r.raise_for_status()
+                reason = pause_reason.from_console(r.json()["result"]["gcode_store"], since)
+            if reason is None and "AFC" in objects:
+                r = await client.get(f"{base}/printer/objects/query", params={"AFC": ""}, headers=self.headers)
+                r.raise_for_status()
+                reason = pause_reason.from_afc(r.json()["result"]["status"].get("AFC"))
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None                                    # extra information; asked again with the next status
+        if reason is not None:
+            reason = pause_reason.with_lane(reason, lanes)
+        _PAUSE[base] = reason
+        return reason
 
     # ---------- printer control (issue #5) ----------
     async def controls(self) -> dict[str, Any]:

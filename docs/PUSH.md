@@ -24,6 +24,8 @@ server event ──encrypted alert / activity state──▶ relay (/push/send) 
   phone has `snapshots` on; these and `finished` take a camera picture first (`_push_picture`, through the bridge for
   bridge printers), kept 15 min under `/api/push/image/<token>.jpg`. Live Activity states carry temperatures and the
   heating phase; the app picks one of 24 pre-rendered layer pictures by `l`/`lt` (no pictures through the relay).
+- 0.55.0: a `paused` notification names the reason, layer and slot when the printer's status has a `pause_reason`
+  (Klipper/COSMOS: tangle, front cover, runout, AFC error); the Live Activity state carries the code as `r`.
 - Bridges send no pushes themselves (nobody registers there) but forward the AI alert and the decision to the cloud.
 
 ## Setting up the cloud (once, Thomas/Dominique)
